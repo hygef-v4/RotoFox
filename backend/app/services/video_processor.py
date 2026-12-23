@@ -13,11 +13,16 @@ from __future__ import annotations
 
 import gc
 import logging
+import re
+import subprocess
+import sys
 from collections.abc import Callable
 
 import cv2
+import numpy as np
 
 from app.services.cache_manager import CacheManager
+from app.services.exporters import find_ffmpeg
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +31,68 @@ logger = logging.getLogger(__name__)
 JPEG_QUALITY = 90
 
 ProgressCallback = Callable[[int, int], None]
+
+
+def _rgb_to_ycc(kr: float, kb: float) -> np.ndarray:
+    """RGB to Y, Cb, Cr for the given luma weights."""
+    luma = np.array([kr, 1 - kr - kb, kb])
+    return np.array([
+        luma,
+        (np.array([0, 0, 1]) - luma) / (2 * (1 - kb)),
+        (np.array([1, 0, 0]) - luma) / (2 * (1 - kr)),
+    ])
+
+
+# Undo a BT.601 decode, redo it as BT.709. Range scaling cancels out, so one 3x3
+# matrix serves limited and full range. Reversed on both axes for BGR frames.
+_BT601_AS_BT709 = (
+    np.linalg.inv(_rgb_to_ycc(0.2126, 0.0722)) @ _rgb_to_ycc(0.299, 0.114)
+)[::-1, ::-1]
+
+# Measured: 4.10 to 5.0 decode every YUV source as BT.601; 5.1 follows the file's tag.
+_OPENCV_FOLLOWS_TAG = tuple(int(part) for part in cv2.__version__.split(".")[:2]) >= (5, 1)
+
+_OTHER_MATRICES = frozenset(
+    {"smpte170m", "bt470bg", "fcc", "smpte240m", "bt2020nc", "bt2020c", "ycgco", "gbr", "ictcp"}
+)
+
+
+def _decodes_bt709_as_bt601(video_path: str, width: int, height: int) -> bool:
+    """True when OpenCV's frames from this source need the BT.709 correction.
+
+    A tagged matrix is obeyed. An untagged YUV source follows the usual player
+    rule: BT.709 when HD (1280 wide or 720 on the short side), else BT.601.
+    """
+    ffmpeg = find_ffmpeg()
+    if ffmpeg is None:
+        logger.warning("No FFmpeg to read the colour matrix; keeping OpenCV's colours")
+        return False
+    try:
+        # No ffprobe ships with the app; "-i" alone prints the stream and exits.
+        probe = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", video_path],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Could not read the colour matrix: %s", exc)
+        return False
+
+    # e.g. "Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), ..."
+    stream = re.search(
+        r"Stream #.*?Video: [^,]+, (\w+)(?:\(([^)]*)\))?",
+        probe.stderr.decode("utf-8", "replace"),
+    )
+    if not stream or not stream[1].startswith(("yuv", "uyvy", "nv", "p0", "p2", "p4")):
+        return False
+
+    for qualifier in (stream[2] or "").split(","):
+        matrix = qualifier.strip().split("/")[0]  # "matrix/primaries/transfer" when they differ
+        if matrix == "bt709":
+            return not _OPENCV_FOLLOWS_TAG
+        if matrix in _OTHER_MATRICES:
+            return False
+    return max(width, height) >= 1280 or min(width, height) >= 720
 
 
 class VideoProcessor:
@@ -115,6 +182,12 @@ class VideoProcessor:
                 video_path, source_fps, total_source_frames, frame_interval, effective_fps,
             )
 
+            fix_colour = _decodes_bt709_as_bt601(
+                video_path,
+                int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+            )
+
             encode_params = [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
             frame_count = 0
             source_frame_idx = 0
@@ -128,6 +201,8 @@ class VideoProcessor:
 
                 if source_frame_idx % frame_interval == 0:
                     frame_path = video_dir / f"{frame_count:05d}.jpg"
+                    if fix_colour:
+                        frame = cv2.transform(frame, _BT601_AS_BT709)
                     # Not cv2.imwrite: on Windows it cannot open non-ASCII paths,
                     # and it reports every failure only by returning False.
                     ok, encoded = cv2.imencode(".jpg", frame, encode_params)

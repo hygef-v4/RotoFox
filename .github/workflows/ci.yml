@@ -25,7 +25,7 @@ jobs:
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install fastapi 'uvicorn[standard]' websockets python-multipart \
                       opencv-python-headless 'numpy<2' pillow psutil \
-                      hydra-core omegaconf iopath \
+                      hydra-core omegaconf iopath imageio-ffmpeg \
                       pytest pytest-asyncio httpx ruff
 
       - name: Lint

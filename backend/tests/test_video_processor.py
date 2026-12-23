@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 from app.core import security
 from app.services import cache_manager
 from app.services.cache_manager import CacheManager
+from app.services.exporters import find_ffmpeg
 from app.services.video_processor import VideoProcessor
 
 
@@ -209,3 +211,48 @@ class TestUpload:
         assert refused.value.status_code == 409
         assert engine.loaded == []
         assert CacheManager.list_sessions() == []
+
+
+class TestColourMatrix:
+    """Most OpenCV builds decode every YUV source with BT.601, shifting BT.709 colours."""
+
+    RED = (200, 40, 40)  # RGB
+
+    @pytest.mark.parametrize(("encoded_with", "tag", "size"), [
+        pytest.param("bt709", "bt709", "640x360", id="tagged-709"),
+        pytest.param("bt601", "smpte170m", "1280x720", id="tagged-601"),
+        pytest.param("bt709", "unknown", "1280x720", id="untagged-hd-is-709"),
+        pytest.param("bt601", "unknown", "640x360", id="untagged-sd-is-601"),
+    ])
+    def test_extracted_colours_match_the_source(self, tmp_path, encoded_with, tag, size):
+        ffmpeg = find_ffmpeg()
+        if ffmpeg is None:
+            pytest.skip("No FFmpeg to build the clip with")
+        source = tmp_path / "colour.mp4"
+        subprocess.run([
+            ffmpeg, "-v", "error", "-f", "lavfi",
+            "-i", f"color=c=0x{bytes(self.RED).hex()}:s={size}:r=24,format=rgb24", "-frames:v", "2",
+            "-vf", f"scale=out_color_matrix={encoded_with}:out_range=tv,format=yuv420p,setparams=colorspace={tag}",
+            "-c:v", "libx264", "-qp", "0", str(source),
+        ], check=True)
+
+        VideoProcessor.extract_frames(str(source), "video_8")
+
+        frame = cv2.imread(str(CacheManager.get_frame_path("video_8", 0)))
+        assert frame[10, 10][::-1].tolist() == pytest.approx(self.RED, abs=4)
+
+    def test_an_rgb_source_is_left_alone(self, tmp_path):
+        ffmpeg = find_ffmpeg()
+        if ffmpeg is None:
+            pytest.skip("No FFmpeg to build the clip with")
+        source = tmp_path / "screen.mkv"
+        subprocess.run([
+            ffmpeg, "-v", "error", "-f", "lavfi",
+            "-i", f"color=c=0x{bytes(self.RED).hex()}:s=1280x720:r=24,format=rgb24", "-frames:v", "2",
+            "-c:v", "ffv1", "-pix_fmt", "bgr0", str(source),
+        ], check=True)
+
+        VideoProcessor.extract_frames(str(source), "video_9")
+
+        frame = cv2.imread(str(CacheManager.get_frame_path("video_9", 0)))
+        assert frame[10, 10][::-1].tolist() == pytest.approx(self.RED, abs=4)
