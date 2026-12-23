@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import pytest
 
+from app.services import cache_manager
 from app.services.cache_manager import CacheManager
 from app.services.video_processor import VideoProcessor
 
@@ -80,3 +81,25 @@ class TestProbe:
         assert info["width"] == 80
         assert info["height"] == 60
         assert info["fps"] == pytest.approx(25, abs=0.5)
+
+
+class TestFrameWrites:
+    def test_extracts_into_a_non_ascii_data_folder(self, tmp_path, monkeypatch):
+        # cv2.imwrite returns False for such paths on Windows without raising.
+        data = tmp_path / "H\u01b0ng \u1ea3nh"
+        data.mkdir()
+        monkeypatch.setattr(cache_manager, "cache_dir", lambda: data)
+        source = make_video(tmp_path / "clip.mp4", frames=6, fps=24)
+
+        count, *_ = VideoProcessor.extract_frames(str(source), "video_6", fps_limit=30)
+
+        assert count == 6
+        assert len(list((data / "video_6").glob("*.jpg"))) == 6
+
+    def test_a_frame_that_cannot_be_written_is_an_error(self, tmp_path):
+        source = make_video(tmp_path / "clip.mp4", frames=6, fps=24)
+        # A directory where the frame should go stands in for a full disk.
+        (CacheManager.get_video_dir("video_7") / "00000.jpg").mkdir()
+
+        with pytest.raises(RuntimeError, match="disk space"):
+            VideoProcessor.extract_frames(str(source), "video_7", fps_limit=30)

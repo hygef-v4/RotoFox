@@ -80,8 +80,8 @@ class VideoProcessor:
             ``(frame_count, effective_fps)``.
 
         Raises:
-            RuntimeError: If OpenCV cannot open the video or it contains no
-                decodable frames.
+            RuntimeError: If OpenCV cannot open the video, it contains no
+                decodable frames, or a frame cannot be saved.
         """
         video_dir = CacheManager.get_video_dir(video_id)
 
@@ -127,7 +127,18 @@ class VideoProcessor:
 
                 if source_frame_idx % frame_interval == 0:
                     frame_path = video_dir / f"{frame_count:05d}.jpg"
-                    cv2.imwrite(str(frame_path), frame, encode_params)
+                    # Not cv2.imwrite: on Windows it cannot open non-ASCII paths,
+                    # and it reports every failure only by returning False.
+                    ok, encoded = cv2.imencode(".jpg", frame, encode_params)
+                    if not ok:
+                        raise RuntimeError(f"Could not encode frame {frame_count} as JPEG.")
+                    try:
+                        frame_path.write_bytes(encoded)
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"Could not write frame {frame_count} to {video_dir}: "
+                            f"{exc.strerror or exc}. Check free disk space and folder permissions."
+                        ) from exc
                     frame_count += 1
 
                     if on_progress and frame_count % report_every == 0:
