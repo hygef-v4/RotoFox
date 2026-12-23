@@ -241,6 +241,12 @@ function App() {
     engine.sendClick(points, boxes, currentFrame, activeObjectId);
   }, [engine, currentFrame, activeObjectId, isBackendReady]);
 
+  const handleTrack = (reverse) => {
+    // Playback and propagation would both drive the current frame.
+    setIsPlaying(false);
+    engine.startTracking(totalFrames, currentFrame, reverse);
+  };
+
   const handleClearClicks = useCallback(() => {
     // The backend refuses this while a job runs; do not wipe the screen first.
     if (engine.isTracking || engine.engineBusy) {
@@ -413,8 +419,8 @@ function App() {
               trackedFrames={engine.trackedFrames}
               objectCoverage={engine.objectCoverage}
               onPlayToggle={() => !engine.isTracking && setIsPlaying((value) => !value)}
-              onTrackForward={() => engine.startTracking(totalFrames, currentFrame, false)}
-              onTrackBackward={() => engine.startTracking(totalFrames, currentFrame, true)}
+              onTrackForward={() => handleTrack(false)}
+              onTrackBackward={() => handleTrack(true)}
               canTrack={canTrack}
               onCancelTracking={engine.cancelTracking}
               onSeek={handleSeek}
