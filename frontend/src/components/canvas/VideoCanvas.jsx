@@ -1,8 +1,16 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Upload, RotateCcw } from 'lucide-react';
 import { ACCEPTED_VIDEO_ATTR, isAcceptedVideoFile } from '../../config';
+import { dropObject, promptsAt, pushPrompts, stepPrompts } from './promptHistory';
 
 const DOT_RADIUS = 6;
+
+/** Extracted frames per second of video time. */
+function frameRate(duration, totalFrames, sourceFps, frameStride) {
+  // The upload reply's source timing is exact; the duration estimate is the fallback.
+  if (sourceFps > 0) return sourceFps / frameStride;
+  return totalFrames > 0 && duration ? totalFrames / duration : 30;
+}
 
 /**
  * Interactive canvas: video frame, AI mask overlay, click points and box drags.
@@ -26,6 +34,9 @@ const VideoCanvas = ({
   currentFrame,
   videoOffsetFrame = 0,
   totalFrames,
+  sourceFps = 0,
+  frameStride = 1,
+  locked = false,
   onVideoMetadataLoaded,
   onFrameChange,
   onPlayToggle,
@@ -51,11 +62,11 @@ const VideoCanvas = ({
 
   const isUploading = uploadProgress.phase !== 'idle';
 
-  const clickPointsRef = useRef([]);
-  const boxesRef = useRef([]);
-  const redoHistoryRef = useRef([]);
+  const [hasBoxes, setHasBoxes] = useState(false);
+
+  const historyRef = useRef(new Map());
+  const currentFrameRef = useRef(currentFrame);
   const toastTimeoutRef = useRef(null);
-  const prevFrameRef = useRef(currentFrame);
 
   const isDraggingRef = useRef(false);
   const dragStartRef = useRef(null);
@@ -76,6 +87,7 @@ const VideoCanvas = ({
   useEffect(() => { onPlayToggleRef.current = onPlayToggle; }, [onPlayToggle]);
   useEffect(() => { onRequestMaskRef.current = onRequestMask; }, [onRequestMask]);
   useEffect(() => { maskBitmapRef.current = maskBitmap; }, [maskBitmap]);
+  useEffect(() => { currentFrameRef.current = currentFrame; }, [currentFrame]);
 
   // ── Draw ────────────────────────────────────────────────────────────────
   const drawCanvas = useCallback(() => {
@@ -90,7 +102,8 @@ const VideoCanvas = ({
     }
 
     const bitmap = maskBitmapRef.current;
-    if (bitmap) {
+    // A closed ImageBitmap reports width 0, and drawImage throws on it.
+    if (bitmap && bitmap.width > 0) {
       if (viewMode === 'isolated') {
         // Keep only the pixels the mask covers.
         ctx.globalCompositeOperation = 'destination-in';
@@ -101,8 +114,14 @@ const VideoCanvas = ({
       }
     }
 
-    boxesRef.current.forEach(({ x1, y1, x2, y2, objId }) => {
-      if (!objects.find((o) => o.id === objId)) return;
+    const prompts = objects.map((obj) => ({
+      obj, ...promptsAt(historyRef.current, currentFrameRef.current, obj.id),
+    }));
+
+    prompts.forEach(({ obj, box }) => {
+      if (!box) return;
+      const { x1, y1, x2, y2 } = box;
+      const objId = obj.id;
 
       const px1 = x1 * canvas.width;
       const py1 = y1 * canvas.height;
@@ -142,10 +161,8 @@ const VideoCanvas = ({
       ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
     }
 
-    clickPointsRef.current.forEach(({ x, y, mode, objId }) => {
-      const obj = objects.find((o) => o.id === objId);
-      if (!obj) return;
-
+    prompts.flatMap(({ obj, points }) => points.map((p) => ({ ...p, obj }))).forEach(({ x, y, mode, obj }) => {
+      const objId = obj.id;
       const px = x * canvas.width;
       const py = y * canvas.height;
       const isAdd = mode === 'add';
@@ -201,93 +218,67 @@ const VideoCanvas = ({
     if (isUploading) return undefined;
     const id = requestAnimationFrame(() => drawCanvas());
     return () => cancelAnimationFrame(id);
-  }, [isUploading, drawCanvas]);
+  }, [isUploading, videoUrl, drawCanvas]);
 
   // ── Prompt history signals ──────────────────────────────────────────────
-  useEffect(() => {
-    clickPointsRef.current = [];
-    boxesRef.current = [];
-    redoHistoryRef.current = [];
-    setPointCount(0);
+  /** Refresh everything derived from the current frame's prompts. */
+  const syncPrompts = useCallback(() => {
+    const prompts = objects.map(
+      (o) => promptsAt(historyRef.current, currentFrameRef.current, o.id),
+    );
+    setPointCount(prompts.reduce((count, p) => count + p.points.length, 0));
+    setHasBoxes(prompts.some((p) => p.box));
     drawCanvas();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clearSignal]);
+  }, [objects, drawCanvas]);
 
-  const resendPrompts = useCallback(() => {
-    const points = clickPointsRef.current.filter((p) => p.objId === activeObjectId);
-    const boxes = boxesRef.current.filter((b) => b.objId === activeObjectId);
-    if (points.length === 0 && boxes.length === 0) return;
-    onCanvasClickRef.current?.(points, boxes);
+  /** Send the active object's prompts on this frame; empty lists clear them. */
+  const sendPrompts = useCallback(() => {
+    const { points, box } = promptsAt(historyRef.current, currentFrameRef.current, activeObjectId);
+    onCanvasClickRef.current?.(points, box ? [box] : []);
   }, [activeObjectId]);
 
   useEffect(() => {
-    if (!undoSignal) return;
+    historyRef.current.clear();
+    syncPrompts();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clearSignal]);
+
+  useEffect(() => {
+    if (!undoSignal || locked) return;
+    if (!stepPrompts(historyRef.current, currentFrame, activeObjectId, -1)) return;
 
     setShowUndoToast(true);
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
     toastTimeoutRef.current = setTimeout(() => setShowUndoToast(false), 2000);
 
-    const boxIndex = boxesRef.current
-      .map((box, index) => ({ box, index }))
-      .reverse()
-      .find(({ box }) => box.objId === activeObjectId);
-
-    if (boxIndex !== undefined) {
-      redoHistoryRef.current.push({ type: 'box', data: boxesRef.current[boxIndex.index] });
-      boxesRef.current = boxesRef.current.filter((_, i) => i !== boxIndex.index);
-    } else {
-      const points = clickPointsRef.current;
-      for (let i = points.length - 1; i >= 0; i -= 1) {
-        if (points[i].objId === activeObjectId) {
-          redoHistoryRef.current.push({ type: 'point', data: points[i] });
-          clickPointsRef.current = [...points.slice(0, i), ...points.slice(i + 1)];
-          break;
-        }
-      }
-    }
-
-    drawCanvas();
-    resendPrompts();
-    setPointCount(clickPointsRef.current.length);
+    syncPrompts();
+    sendPrompts();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [undoSignal]);
 
   useEffect(() => {
-    if (!redoSignal || redoHistoryRef.current.length === 0) return;
+    if (!redoSignal || locked) return;
+    if (!stepPrompts(historyRef.current, currentFrame, activeObjectId, 1)) return;
 
-    const item = redoHistoryRef.current.pop();
-    if (item.type === 'box') {
-      boxesRef.current = [...boxesRef.current, item.data];
-    } else {
-      clickPointsRef.current = [...clickPointsRef.current, item.data];
-    }
-
-    drawCanvas();
-    resendPrompts();
-    setPointCount(clickPointsRef.current.length);
+    syncPrompts();
+    sendPrompts();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [redoSignal]);
 
   useEffect(() => {
     if (deleteObjectSignal?.id === undefined) return;
-    clickPointsRef.current = clickPointsRef.current.filter((p) => p.objId !== deleteObjectSignal.id);
-    boxesRef.current = boxesRef.current.filter((b) => b.objId !== deleteObjectSignal.id);
-    setPointCount(clickPointsRef.current.length);
-    drawCanvas();
-  }, [deleteObjectSignal, drawCanvas]);
+    dropObject(historyRef.current, deleteObjectSignal.id);
+    syncPrompts();
+    // Once per deletion only: a later object can be given the same id.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deleteObjectSignal]);
 
   useEffect(() => {
-    if (prevFrameRef.current === currentFrame) return;
-    prevFrameRef.current = currentFrame;
-    clickPointsRef.current = [];
-    boxesRef.current = [];
-    setPointCount(0);
-    drawCanvas();
+    syncPrompts();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentFrame]);
 
   // ── Marching-ants animation, only while a box exists ────────────────────
-  const [hasBoxes, setHasBoxes] = useState(false);
   useEffect(() => {
     if (!hasBoxes || isPlaying) return undefined;
     let animId;
@@ -314,9 +305,12 @@ const VideoCanvas = ({
   useEffect(() => {
     const video = videoRef.current;
     if (!video || isPlaying || !video.duration) return;
-    const effectiveFps = totalFrames > 0 ? totalFrames / video.duration : 30;
-    video.currentTime = (currentFrame + videoOffsetFrame) / effectiveFps;
-  }, [currentFrame, videoOffsetFrame, isPlaying, totalFrames]);
+    const effectiveFps = frameRate(video.duration, totalFrames, sourceFps, frameStride);
+    // Mid-frame, since a boundary can round to the previous picture. With source
+    // timing that is the middle of the one source frame that was extracted.
+    const middle = sourceFps > 0 ? 0.5 / frameStride : 0.5;
+    video.currentTime = (currentFrame + videoOffsetFrame + middle) / effectiveFps;
+  }, [currentFrame, videoOffsetFrame, isPlaying, totalFrames, sourceFps, frameStride]);
 
   useEffect(() => {
     if (!isPlaying) return undefined;
@@ -327,13 +321,14 @@ const VideoCanvas = ({
       const video = videoRef.current;
       if (!video) return;
 
-      const effectiveFps = (totalFrames > 0 && video.duration) ? totalFrames / video.duration : 30;
+      const effectiveFps = frameRate(video.duration, totalFrames, sourceFps, frameStride);
       const frame = Math.floor(video.currentTime * effectiveFps) - videoOffsetFrame;
       const lastValidFrame = Math.max(0, totalFrames - 1);
 
-      if (frame > lastValidFrame) {
+      if (frame > lastValidFrame || video.ended) {
         onPlayToggle(false);
         onFrameChange(0);
+        onRequestMaskRef.current?.(videoOffsetFrame);
       } else if (frame >= 0 && frame !== lastFrame) {
         lastFrame = frame;
         onFrameChange(frame);
@@ -347,7 +342,7 @@ const VideoCanvas = ({
     animId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(animId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, totalFrames, videoOffsetFrame, onFrameChange, onPlayToggle]);
+  }, [isPlaying, totalFrames, videoOffsetFrame, sourceFps, frameStride, onFrameChange, onPlayToggle]);
 
   useEffect(() => {
     isDraggingRef.current = false;
@@ -403,26 +398,27 @@ const VideoCanvas = ({
       onPlayToggleRef.current?.(false);
       return;
     }
+    // The backend refuses prompts during a job, so none may enter the history.
+    if (locked) return;
 
     const { x, y } = getCoords(event);
     const mode = clickModeRef.current;
 
     if (mode === 'add' || mode === 'remove') {
-      clickPointsRef.current = [...clickPointsRef.current, { x, y, mode, objId: activeObjectId }];
-      redoHistoryRef.current = [];
-      setPointCount(clickPointsRef.current.length);
-      drawCanvas();
-      onCanvasClickRef.current?.(
-        clickPointsRef.current.filter((p) => p.objId === activeObjectId),
-        boxesRef.current.filter((b) => b.objId === activeObjectId),
-      );
+      const frame = currentFrameRef.current;
+      const { points } = promptsAt(historyRef.current, frame, activeObjectId);
+      pushPrompts(historyRef.current, frame, activeObjectId, {
+        points: [...points, { x, y, mode }],
+      });
+      syncPrompts();
+      sendPrompts();
     } else {
       isDraggingRef.current = true;
       dragStartRef.current = { x, y, objId: activeObjectId };
       dragEndRef.current = { x, y };
       drawCanvas();
     }
-  }, [drawCanvas, activeObjectId, videoUrl]);
+  }, [drawCanvas, syncPrompts, sendPrompts, activeObjectId, videoUrl, locked]);
 
   const handleMouseMove = useCallback((event) => {
     if (!isDraggingRef.current) return;
@@ -437,26 +433,23 @@ const VideoCanvas = ({
     const { x, y } = getCoords(event);
     const start = dragStartRef.current ?? { x, y };
 
-    if (Math.hypot(x - start.x, y - start.y) > 0.01) {
-      boxesRef.current = [...boxesRef.current, {
-        x1: Math.min(start.x, x),
-        y1: Math.min(start.y, y),
-        x2: Math.max(start.x, x),
-        y2: Math.max(start.y, y),
-        objId: activeObjectId,
-      }];
-      redoHistoryRef.current = [];
-      setHasBoxes(true);
-      onCanvasClickRef.current?.(
-        clickPointsRef.current.filter((p) => p.objId === activeObjectId),
-        boxesRef.current.filter((b) => b.objId === activeObjectId),
-      );
+    if (!locked && Math.hypot(x - start.x, y - start.y) > 0.01) {
+      // SAM 2 takes one box per object per frame, so this replaces any earlier one.
+      pushPrompts(historyRef.current, currentFrameRef.current, activeObjectId, {
+        box: {
+          x1: Math.min(start.x, x),
+          y1: Math.min(start.y, y),
+          x2: Math.max(start.x, x),
+          y2: Math.max(start.y, y),
+        },
+      });
+      sendPrompts();
     }
 
     dragStartRef.current = null;
     dragEndRef.current = null;
-    drawCanvas();
-  }, [drawCanvas, activeObjectId]);
+    syncPrompts();
+  }, [syncPrompts, sendPrompts, activeObjectId, locked]);
 
   const handleMouseLeave = useCallback(() => {
     if (!isDraggingRef.current) return;
@@ -465,8 +458,6 @@ const VideoCanvas = ({
     dragEndRef.current = null;
     drawCanvas();
   }, [drawCanvas]);
-
-  useEffect(() => { setHasBoxes(boxesRef.current.length > 0); }, [clearSignal, undoSignal, redoSignal, currentFrame]);
 
   const handleLoadedMetadata = useCallback((event) => {
     const video = event.target;

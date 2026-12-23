@@ -43,6 +43,7 @@ function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
   const [totalFrames, setTotalFrames] = useState(0);
+  const [sourceTiming, setSourceTiming] = useState(null);
   const [viewMode, setViewMode] = useState('overlay');
   const [isBackendReady, setIsBackendReady] = useState(false);
 
@@ -166,17 +167,17 @@ function App() {
 
   // ── Tracking feedback ───────────────────────────────────────────────────
   useEffect(() => {
-    if (engine.isTracking) setCurrentFrame(engine.progressData.currentFrame);
+    // The last frame can land in the same render that ends the run: follow once more.
+    if (engine.isTracking || wasTracking.current) setCurrentFrame(engine.progressData.currentFrame);
+    wasTracking.current = engine.isTracking;
   }, [engine.progressData.currentFrame, engine.isTracking]);
 
   useEffect(() => {
-    if (wasTracking.current && !engine.isTracking && engine.trackedFrames.length > 0) {
-      setShowTrackingToast(true);
-      if (trackingToastTimer.current) clearTimeout(trackingToastTimer.current);
-      trackingToastTimer.current = setTimeout(() => setShowTrackingToast(false), 3500);
-    }
-    wasTracking.current = engine.isTracking;
-  }, [engine.isTracking, engine.trackedFrames.length]);
+    if (!engine.completedRuns) return;
+    setShowTrackingToast(true);
+    if (trackingToastTimer.current) clearTimeout(trackingToastTimer.current);
+    trackingToastTimer.current = setTimeout(() => setShowTrackingToast(false), 3500);
+  }, [engine.completedRuns]);
 
   // Release the previous blob when the component unmounts. Each import created
   // an object URL that pinned the whole video file in memory for the lifetime
@@ -188,6 +189,11 @@ function App() {
 
   // ── Actions ─────────────────────────────────────────────────────────────
   const handleVideoImport = useCallback(async (url, file) => {
+    if (engine.isTracking || engine.engineBusy) {
+      URL.revokeObjectURL(url);
+      engine.reportError('Stop tracking or wait for the export to finish before importing.');
+      return;
+    }
     if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
     objectUrlRef.current = url;
 
@@ -195,16 +201,29 @@ function App() {
     setIsPlaying(false);
     setCurrentFrame(0);
     setIsBackendReady(false);
+    setSourceTiming(null);
     setObjects([{ id: 1, color: OBJECT_COLORS[0], name: 'Object 1' }]);
     setActiveObjectId(1);
     setClearSignal((value) => value + 1);
     engine.clearMaskCache();
 
     const result = await engine.uploadVideo(file);
+    if (objectUrlRef.current !== url) return;  // a newer import owns the screen
     if (result) {
       setTotalFrames(result.frames_count);
+      if (result.source_fps > 0 && result.frame_stride >= 1) {
+        setSourceTiming({ sourceFps: result.source_fps, frameStride: result.frame_stride });
+      }
       setIsBackendReady(true);
+      return;
     }
+    // No backend session for this clip, so go back to the import screen.
+    URL.revokeObjectURL(url);
+    objectUrlRef.current = null;
+    setVideoUrl(null);
+    setIsPlaying(false);
+    setCurrentFrame(0);
+    setTotalFrames(0);
   }, [engine]);
 
   const handleSeek = useCallback((frame) => {
@@ -222,7 +241,18 @@ function App() {
     engine.sendClick(points, boxes, currentFrame, activeObjectId);
   }, [engine, currentFrame, activeObjectId, isBackendReady]);
 
+  const handleTrack = (reverse) => {
+    // Playback and propagation would both drive the current frame.
+    setIsPlaying(false);
+    engine.startTracking(totalFrames, currentFrame, reverse);
+  };
+
   const handleClearClicks = useCallback(() => {
+    // The backend refuses this while a job runs; do not wipe the screen first.
+    if (engine.isTracking || engine.engineBusy) {
+      engine.reportError('Wait for the current job to finish before resetting.');
+      return;
+    }
     setClearSignal((value) => value + 1);
     engine.clearMaskCache();
     engine.clearBackendState(currentFrame);
@@ -243,15 +273,17 @@ function App() {
 
   const handleDeleteObject = useCallback((event, id) => {
     event.stopPropagation();
-    setObjects((prev) => {
-      if (prev.length <= 1) return prev;
-      const remaining = prev.filter((o) => o.id !== id);
-      setActiveObjectId((active) => (active === id ? remaining[0].id : active));
-      return remaining;
-    });
+    if (objects.length <= 1) return;
+    if (engine.isTracking || engine.engineBusy) {
+      engine.reportError('Wait for the current job to finish before removing an object.');
+      return;
+    }
+    const remaining = objects.filter((o) => o.id !== id);
+    setObjects(remaining);
+    setActiveObjectId((active) => (active === id ? remaining[0].id : active));
     engine.removeObject(id, currentFrame);
     setDeleteObjectSignal({ id, at: performance.now() });
-  }, [engine, currentFrame]);
+  }, [engine, currentFrame, objects]);
 
   // ── Keyboard ────────────────────────────────────────────────────────────
   useKeyboardShortcuts({
@@ -358,6 +390,8 @@ function App() {
               isPlaying={isPlaying}
               currentFrame={currentFrame}
               totalFrames={totalFrames}
+              {...sourceTiming}
+              locked={engine.isTracking || engine.engineBusy}
               onVideoMetadataLoaded={() => {}}
               onFrameChange={setCurrentFrame}
               onPlayToggle={setIsPlaying}
@@ -385,8 +419,8 @@ function App() {
               trackedFrames={engine.trackedFrames}
               objectCoverage={engine.objectCoverage}
               onPlayToggle={() => !engine.isTracking && setIsPlaying((value) => !value)}
-              onTrackForward={() => engine.startTracking(totalFrames, currentFrame, false)}
-              onTrackBackward={() => engine.startTracking(totalFrames, currentFrame, true)}
+              onTrackForward={() => handleTrack(false)}
+              onTrackBackward={() => handleTrack(true)}
               canTrack={canTrack}
               onCancelTracking={engine.cancelTracking}
               onSeek={handleSeek}

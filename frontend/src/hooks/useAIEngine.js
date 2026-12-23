@@ -18,6 +18,8 @@ import { useMaskCache } from './useMaskCache';
  */
 
 const TRACKED_FRAMES_FLUSH_MS = 250;
+const BUSY_RETRIES = 4;
+const CONNECTION_LOST = 'Lost the connection to the backend.';
 
 export function useAIEngine() {
   const [isConnected, setIsConnected] = useState(false);
@@ -27,6 +29,7 @@ export function useAIEngine() {
   const [videoId, setVideoId] = useState(null);
   const [engineBusy, setEngineBusy] = useState(false);
   const [lastError, setLastError] = useState(null);
+  const [completedRuns, setCompletedRuns] = useState(0);
 
   const [progressData, setProgressData] = useState({
     currentFrame: 0,
@@ -106,10 +109,36 @@ export function useAIEngine() {
     });
   }, []);
 
+  // ── Displayed mask ──────────────────────────────────────────────────────
+  // Replies arrive late and out of order with seeking, so only the mask of the
+  // frame on screen may be painted.
+  const displayedFrameRef = useRef(0);
+  const requestMaskTimerRef = useRef(null);
+  const pendingImportRef = useRef(null);
+  // Only the newest upload may set the session or drive the progress overlay.
+  const uploadSeqRef = useRef(0);
+  const uploadingRef = useRef(false);
+
+  const showMask = useCallback((bitmap) => {
+    masks.pin(bitmap);
+    setMaskBitmap(bitmap);
+  }, [masks]);
+
+  const clearMaskCache = useCallback(() => {
+    clearTimeout(requestMaskTimerRef.current);
+    masks.clear();
+    coverageRef.current.clear();
+    setTrackedFrames([]);
+    setObjectCoverage({});
+    showMask(null);
+  }, [masks, showMask]);
+
   // ── Connection ──────────────────────────────────────────────────────────
   useEffect(() => {
+    let socket = null;
     let reconnectTimer = null;
     let reconnectDelay = 1000;
+    let busyRetries = 0;
     let mounted = true;
 
     async function handleMessage(event) {
@@ -128,21 +157,27 @@ export function useAIEngine() {
             currentFrame: data.frame,
             progress: data.progress,
           }));
+          displayedFrameRef.current = data.frame;
           recordCoverage(data.frame, data.obj_ids);
           const bitmap = await masks.store(data.frame, data.mask_base64);
-          if (bitmap) setMaskBitmap(bitmap);
+          if (bitmap !== undefined && displayedFrameRef.current === data.frame) showMask(bitmap);
           scheduleCoverageFlush();
           break;
         }
 
         case 'completed':
         case 'cancelled':
+        case 'tracking_error':
           setIsTracking(false);
           setTrackedFrames(masks.getTrackedFrames());
           scheduleCoverageFlush();
+          if (data.status === 'completed') setCompletedRuns((count) => count + 1);
+          if (data.status === 'tracking_error') setLastError(data.message || 'Tracking failed.');
           break;
 
         case 'extract_progress':
+          // A superseded extraction keeps reporting; it must not reopen the overlay.
+          if (!uploadingRef.current) break;
           setUploadProgress({
             phase: 'extracting',
             percent: data.progress ?? 0,
@@ -152,32 +187,55 @@ export function useAIEngine() {
 
         case 'mask_update':
         case 'received': {
+          // No session while an import uploads: this answers the previous clip.
+          if (!videoIdRef.current) break;
+          if (data.cleared) {
+            clearMaskCache();
+            break;
+          }
           const frameIdx = data.frame;
-          if (data.mask_base64) {
-            const bitmap = await masks.store(frameIdx, data.mask_base64);
-            setMaskBitmap(bitmap);
-            if (data.obj_id !== undefined) recordCoverage(frameIdx, [data.obj_id]);
-            scheduleCoverageFlush();
-          } else {
-            await masks.store(frameIdx, null);
-            setMaskBitmap(null);
-            if (data.cleared) {
-              masks.clear();
-              coverageRef.current.clear();
-              setTrackedFrames([]);
-              setObjectCoverage({});
+
+          if (data.removed_object !== undefined) {
+            // The masks of every frame may have changed.
+            masks.dropBitmaps();
+            coverageRef.current.delete(data.removed_object);
+            masks.retrack(Array.from(coverageRef.current.values()).flatMap((f) => Array.from(f)));
+            const current = displayedFrameRef.current;
+            if (frameIdx !== current) showMask(null);
+            if (frameIdx !== current || !data.mask_base64) {
+              wsRef.current?.send(JSON.stringify({ action: 'get_mask', frame_idx: current }));
+            }
+          } else if (data.status === 'received') {
+            if (!data.mask_base64) {
+              coverageRef.current.forEach((frames) => frames.delete(frameIdx));
+              masks.untrack(frameIdx);
+            } else if (data.prompts_cleared) {
+              coverageRef.current.get(data.obj_id)?.delete(frameIdx);
+            } else if (data.obj_id !== undefined) {
+              recordCoverage(frameIdx, [data.obj_id]);
             }
           }
+
+          const bitmap = await masks.store(frameIdx, data.mask_base64);
+          if (bitmap !== undefined && displayedFrameRef.current === frameIdx) showMask(bitmap);
+          scheduleCoverageFlush();
           break;
         }
 
         case 'video_loaded':
+          // Everything queued before this reply belonged to the previous clip.
+          if (data.video_id === pendingImportRef.current) {
+            pendingImportRef.current = null;
+            clearMaskCache();
+          }
           if (data.frames_count) {
             setProgressData((prev) => ({ ...prev, totalFrames: data.frames_count }));
           }
           break;
 
         case 'system_info':
+          // Only an accepted session answers; a refused one is closed first.
+          busyRetries = 0;
           setSystemInfo(data.system_info);
           break;
 
@@ -236,6 +294,7 @@ export function useAIEngine() {
           break;
 
         case 'export_completed':
+          setEngineBusy(false);
           setExportState({
             status: 'completed',
             progress: 100,
@@ -246,10 +305,13 @@ export function useAIEngine() {
           break;
 
         case 'export_cancelled':
+          setEngineBusy(false);
           setExportState((prev) => ({ ...prev, status: 'cancelled', message: 'Export cancelled.' }));
           break;
 
         case 'export_error':
+          // A refused export gets no engine_ready.
+          setEngineBusy(false);
           setExportState((prev) => ({
             ...prev,
             status: 'error',
@@ -263,10 +325,9 @@ export function useAIEngine() {
 
         case 'error':
           console.error('Backend error:', data.message);
+          // onclose retries first and reports only if the refusal persists.
+          if (data.code === 'session_in_use') break;
           setLastError(data.message || 'Unknown backend error');
-          if (data.code === 'session_in_use') {
-            setConnectionError(data.message);
-          }
           break;
 
         default:
@@ -285,7 +346,7 @@ export function useAIEngine() {
         wsRef.current = null;
       }
 
-      const socket = new WebSocket(getWsUrl());
+      socket = new WebSocket(getWsUrl());
 
       socket.onopen = () => {
         wsRef.current = socket;
@@ -301,19 +362,32 @@ export function useAIEngine() {
       socket.onmessage = (event) => { handleMessage(event); };
 
       socket.onclose = (event) => {
-        if (wsRef.current === socket) wsRef.current = null;
+        if (!mounted) return;
+        if (wsRef.current === event.target) wsRef.current = null;
         setIsConnected(false);
         setIsTracking(false);
+        setEngineBusy(false);
+        // Their terminal messages can no longer arrive.
+        setExportState((prev) => (prev.status === 'rendering'
+          ? { ...prev, status: 'error', message: CONNECTION_LOST } : prev));
+        setDownloadStatus((prev) => (prev.status === 'downloading'
+          ? { ...prev, status: 'error', message: CONNECTION_LOST } : prev));
 
-        // 1008 (policy violation) and 1013 (try again later) are deliberate
-        // refusals — bad token, blocked origin, or another editor already
-        // connected. Reconnecting in a loop would only hammer the backend.
+        // 1008 (policy violation) is a deliberate refusal — bad token or blocked
+        // origin. Reconnecting in a loop would only hammer the backend.
         if (event.code === 1008) {
           setConnectionError('The backend refused this connection. Restart RotoFox.');
           return;
         }
+        // 1013 means another editor holds the session, which is also true just
+        // after a window reload, until the backend releases the old socket.
         if (event.code === 1013) {
-          setConnectionError('Another RotoFox window is already connected to the backend.');
+          if (busyRetries >= BUSY_RETRIES) {
+            setConnectionError('Another RotoFox window is already connected to the backend.');
+            return;
+          }
+          reconnectTimer = setTimeout(connect, 1000 * 2 ** busyRetries);
+          busyRetries += 1;
           return;
         }
 
@@ -335,10 +409,9 @@ export function useAIEngine() {
       mounted = false;
       clearTimeout(reconnectTimer);
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
-      if (wsRef.current) {
-        try { wsRef.current.close(); } catch { /* ignore */ }
-        wsRef.current = null;
-      }
+      // `socket`, not wsRef: that is only set once the connection has opened.
+      try { socket?.close(); } catch { /* ignore */ }
+      wsRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -354,6 +427,9 @@ export function useAIEngine() {
 
   // ── Prompting ───────────────────────────────────────────────────────────
   const sendClick = useCallback((points, boxes, frameIdx, objId = 1) => {
+    // A pending get_mask would be answered after the click and wipe its preview.
+    clearTimeout(requestMaskTimerRef.current);
+    displayedFrameRef.current = frameIdx;
     send({
       action: 'click',
       frame_idx: frameIdx,
@@ -374,7 +450,11 @@ export function useAIEngine() {
       start_frame: startFrame,
       reverse,
     });
-    if (ok) setIsTracking(true);
+    if (!ok) return;
+    displayedFrameRef.current = startFrame;
+    // Or the timeline would jump to the previous run's last frame.
+    setProgressData((prev) => ({ ...prev, currentFrame: startFrame, progress: 0 }));
+    setIsTracking(true);
   }, [send]);
 
   const cancelTracking = useCallback(() => {
@@ -386,44 +466,38 @@ export function useAIEngine() {
   }, [send]);
 
   const removeObject = useCallback((objId, frameIdx) => {
-    coverageRef.current.delete(objId);
+    displayedFrameRef.current = frameIdx;
     send({ action: 'remove_object', obj_id: objId, frame_idx: frameIdx });
   }, [send]);
 
   // ── Masks ───────────────────────────────────────────────────────────────
-  const requestMaskTimerRef = useRef(null);
-
   const requestMask = useCallback((frameIdx) => {
+    displayedFrameRef.current = frameIdx;
+    clearTimeout(requestMaskTimerRef.current);
     const cached = masks.get(frameIdx);
     if (cached !== undefined) {
-      setMaskBitmap(cached);
+      showMask(cached);
       return;
     }
     // Clear immediately so the previous frame's overlay does not linger over an
     // untracked frame during playback.
-    setMaskBitmap(null);
+    showMask(null);
 
-    if (requestMaskTimerRef.current) clearTimeout(requestMaskTimerRef.current);
     requestMaskTimerRef.current = setTimeout(() => {
       send({ action: 'get_mask', frame_idx: frameIdx });
     }, 100);
-  }, [masks, send]);
-
-  const clearMaskCache = useCallback(() => {
-    masks.clear();
-    coverageRef.current.clear();
-    setTrackedFrames([]);
-    setObjectCoverage({});
-    setMaskBitmap(null);
-  }, [masks]);
+  }, [masks, send, showMask]);
 
   // ── Export ──────────────────────────────────────────────────────────────
   const startExport = useCallback((settings) => {
-    setExportState({
-      status: 'rendering', progress: 0, message: 'Preparing export...', filePath: '', warning: '',
+    const show = (status, message) => setExportState({
+      status, progress: 0, message, filePath: '', warning: '',
     });
-    setEngineBusy(true);
-    send({
+    if (engineBusy) {
+      show('error', 'An export is already running.');
+      return;
+    }
+    const ok = send({
       action: 'export',
       video_id: videoIdRef.current,
       format: settings.format,
@@ -433,7 +507,13 @@ export function useAIEngine() {
       resolution: settings.resolution || 'original',
       fps: settings.fps || 'original',
     });
-  }, [send]);
+    if (!ok) {
+      show('error', 'Not connected to the backend.');
+      return;
+    }
+    show('rendering', 'Preparing export...');
+    setEngineBusy(true);
+  }, [send, engineBusy]);
 
   const cancelExport = useCallback(() => { send({ action: 'cancel_export' }); }, [send]);
 
@@ -449,7 +529,15 @@ export function useAIEngine() {
    * progress bar with `Math.random()`. XMLHttpRequest can.
    */
   const uploadVideo = useCallback((file) => new Promise((resolve) => {
+    uploadSeqRef.current += 1;
+    const seq = uploadSeqRef.current;
+    const superseded = () => seq !== uploadSeqRef.current;
+    uploadingRef.current = true;
     setUploadProgress({ phase: 'uploading', percent: 0, detail: 'Uploading video...' });
+    // The previous clip's session ends here, whether or not this upload succeeds.
+    setVideoId(null);
+    videoIdRef.current = null;
+    displayedFrameRef.current = 0;
 
     const formData = new FormData();
     formData.append('file', file);
@@ -461,7 +549,7 @@ export function useAIEngine() {
     Object.entries(headers).forEach(([key, value]) => request.setRequestHeader(key, value));
 
     request.upload.onprogress = (event) => {
-      if (!event.lengthComputable) return;
+      if (!event.lengthComputable || superseded()) return;
       setUploadProgress({
         phase: 'uploading',
         percent: Math.round((event.loaded / event.total) * 100),
@@ -470,12 +558,23 @@ export function useAIEngine() {
     };
 
     request.upload.onload = () => {
+      if (superseded()) return;
       setUploadProgress({ phase: 'extracting', percent: 0, detail: 'Extracting frames...' });
     };
 
     request.onload = () => {
       let data = null;
       try { data = JSON.parse(request.responseText); } catch { /* handled below */ }
+
+      if (superseded()) {
+        // The backend loaded this older clip on its way out; load the newest again.
+        if (data?.status === 'success' && videoIdRef.current) {
+          send({ action: 'set_video_id', video_id: videoIdRef.current });
+        }
+        resolve(null);
+        return;
+      }
+      uploadingRef.current = false;
 
       if (request.status >= 400 || !data || data.status !== 'success') {
         const message = data?.message || data?.detail || `Upload failed (HTTP ${request.status})`;
@@ -488,15 +587,23 @@ export function useAIEngine() {
       setUploadProgress({ phase: 'initializing', percent: 100, detail: 'Initializing SAM 2...' });
       setVideoId(data.video_id);
       videoIdRef.current = data.video_id;
+      pendingImportRef.current = data.video_id;
       setProgressData((prev) => ({ ...prev, totalFrames: data.frames_count }));
       send({ action: 'set_video_id', video_id: data.video_id });
 
       if (data.warning) setLastError(data.warning);
-      setTimeout(() => setUploadProgress({ phase: 'idle', percent: 0, detail: '' }), 400);
+      setTimeout(() => {
+        if (!superseded()) setUploadProgress({ phase: 'idle', percent: 0, detail: '' });
+      }, 400);
       resolve(data);
     };
 
     request.onerror = () => {
+      if (superseded()) {
+        resolve(null);
+        return;
+      }
+      uploadingRef.current = false;
       setUploadProgress({ phase: 'idle', percent: 0, detail: '' });
       setLastError('Could not reach the backend. Is it still running?');
       resolve(null);
@@ -509,10 +616,13 @@ export function useAIEngine() {
   const getSystemInfo = useCallback(() => { send({ action: 'get_system_info' }); }, [send]);
 
   const downloadModel = useCallback((modelId) => {
+    const ok = send({ action: 'download_model', model_id: modelId });
     setDownloadStatus({
-      model_id: modelId, progress: 0, status: 'downloading', message: 'Starting download...',
+      model_id: modelId,
+      progress: 0,
+      status: ok ? 'downloading' : 'error',
+      message: ok ? 'Starting download...' : 'Not connected to the backend.',
     });
-    send({ action: 'download_model', model_id: modelId });
   }, [send]);
 
   const cancelDownload = useCallback(() => { send({ action: 'cancel_download' }); }, [send]);
@@ -542,6 +652,8 @@ export function useAIEngine() {
     engineBusy,
     lastError,
     dismissError,
+    reportError: setLastError,
+    completedRuns,
     maskBitmap,
     progressData,
     uploadProgress,
