@@ -264,6 +264,14 @@ class TestRemoveObject:
 
 
 class TestRebuild:
+    def test_prompts_are_replayed_after_an_export(self, engine):
+        click(engine, 0, 1)
+        unload_and_restore(engine)
+        click(engine, 0, 2)
+
+        track(engine)
+
+        assert saved_objects(5) == ({1, 2}, {1, 2})
 
     def test_tracking_keeps_mattes_of_objects_sam2_does_not_know(self, engine, monkeypatch):
         click(engine, 0, 1)
@@ -277,6 +285,23 @@ class TestRebuild:
 
         assert saved_objects(5) == ({1, 2}, {1, 2})
         assert overlay_objects(sent[5]["mask_base64"]) == {1, 2}
+
+    def test_clear_removal_and_a_new_video_drop_prompts(self, engine):
+        click(engine, 0, 1)
+        click(engine, 0, 2)
+        engine.remove_object(2, 0)
+        unload_and_restore(engine)
+        assert engine.inference_state["obj_ids"] == [1]
+
+        engine.clear_all_prompts()
+        unload_and_restore(engine)
+        assert engine.inference_state["obj_ids"] == []
+
+        click(engine, 0, 1)
+        write_frames("video_2")
+        engine.load_video("video_2")
+        unload_and_restore(engine)
+        assert engine.inference_state["obj_ids"] == []
 
 
 # ── Propagation job lifecycle ─────────────────────────────────────────────

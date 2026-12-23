@@ -94,6 +94,9 @@ class AIEngine:
         self.frame_count: int = 0
         self.interaction_frames: set[int] = set()
         self.tracked_objects: set[int] = set()
+        # The clicks behind each (frame, object), kept because SAM 2's own copy is
+        # lost whenever its inference state is rebuilt.
+        self.prompts: dict[tuple[int, int], dict[str, Any]] = {}
         self.active_model_id: str | None = None
         self.device: torch.device = self._select_device()
         self.matting: MattingEngine = MattingEngine(self.device)
@@ -254,9 +257,6 @@ class AIEngine:
         if fps and fps > 0:
             self.video_fps = fps
 
-        self.interaction_frames = set()
-        self.tracked_objects = set()
-
         # Release the previous state before allocating a new one, or peak VRAM
         # briefly holds two full videos' worth of image features.
         if self.inference_state is not None:
@@ -272,7 +272,24 @@ class AIEngine:
             self.inference_state = self.predictor.init_state(video_path=str(video_dir))
             self.predictor.reset_state(self.inference_state)
 
+        if video_id != self.video_id:
+            self.prompts.clear()
+            self.interaction_frames = set()
+            self.tracked_objects = set()
         self.video_id = video_id
+        self._replay_prompts()
+
+    def _replay_prompts(self) -> None:
+        """Give a rebuilt SAM 2 state the clicks the previous one held."""
+        with self._amp():
+            for (frame_idx, obj_id), prompt in self.prompts.items():
+                self.predictor.add_new_points_or_box(
+                    inference_state=self.inference_state,
+                    frame_idx=frame_idx,
+                    obj_id=obj_id,
+                    clear_old_points=True,
+                    **prompt,
+                )
 
     def reload_after_export(self) -> None:
         """Restore the tracking model and video state after an export.
@@ -362,6 +379,10 @@ class AIEngine:
                 clear_old_points=True,
             )
 
+        self.prompts[(frame_idx, obj_id)] = {
+            "points": abs_points, "labels": abs_labels, "box": abs_box,
+        }
+
         # Save the click itself, so it outlives the client's cache and is exported
         # without tracking. Only the clicked object is taken from the prediction:
         # SAM 2 reports the others as empty on frames it has not tracked.
@@ -392,6 +413,7 @@ class AIEngine:
             self.predictor.remove_object(self.inference_state, obj_id, need_output=False)
 
         self.tracked_objects.discard(obj_id)
+        self.prompts = {key: value for key, value in self.prompts.items() if key[1] != obj_id}
         obj_dir = self._object_dirs().get(obj_id)
         affected = sorted(int(p.stem) for p in obj_dir.glob("*.png")) if obj_dir else []
         self._delete_object_alpha(obj_id)
@@ -411,6 +433,7 @@ class AIEngine:
         if self.video_id:
             CacheManager.clear_masks(self.video_id)
             self._discard_refined()
+        self.prompts.clear()
         self.interaction_frames.clear()
         self.tracked_objects.clear()
         logger.info("Cleared prompts and masks for %s", self.video_id)
