@@ -558,7 +558,7 @@ class AIEngine:
             path = obj_dir / f"{frame_idx:05d}.png"
             if obj_id in exclude or not path.exists():
                 continue
-            matte = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+            matte = read_image(path, cv2.IMREAD_GRAYSCALE)
             if matte is not None:
                 mattes[obj_id] = matte
         return mattes
@@ -591,12 +591,12 @@ class AIEngine:
         with open(mask_dir / f"{frame_idx:05d}.png", "wb") as handle:
             handle.write(base64.b64decode(overlay_b64))
 
-        cv2.imwrite(str(alpha_dir / f"{frame_idx:05d}.png"), combined)
+        write_image(alpha_dir / f"{frame_idx:05d}.png", combined)
 
         for obj_id, alpha in per_object.items():
             obj_dir = alpha_dir / f"obj{obj_id}"
             obj_dir.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(obj_dir / f"{frame_idx:05d}.png"), alpha)
+            write_image(obj_dir / f"{frame_idx:05d}.png", alpha)
 
         return overlay_b64
 
@@ -624,7 +624,7 @@ class AIEngine:
 
         overlay_b64, combined = self._compose(layers)
         mask_path.write_bytes(base64.b64decode(overlay_b64))
-        cv2.imwrite(str(alpha_path), combined)
+        write_image(alpha_path, combined)
 
     def _saved_overlay(self, frame_idx: int) -> str | None:
         """Return the saved overlay of a frame as base64, if it has one."""
