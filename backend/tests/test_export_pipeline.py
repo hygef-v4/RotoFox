@@ -337,7 +337,8 @@ class TestColour:
         assert info.get("color_space") == "bt709"
         assert info.get("color_primaries") == "bt709"
         assert info.get("color_transfer") == "bt709"
-        assert info.get("color_range") == "tv"
+        # ProRes stores no range (it is always limited); older ffprobe reports none.
+        assert info.get("color_range") in (("tv", None) if export_format == "mov" else ("tv",))
         rgb = decode_bt709(out, 64, 64).astype(int)
         assert np.abs(rgb[10, 10] - SOURCE_BGR[::-1]).max() <= 4, rgb[10, 10]
         if export_type == "solid":
