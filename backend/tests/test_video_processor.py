@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
+import sys
+import time
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
 
+from app.core import security
 from app.services import cache_manager
 from app.services.cache_manager import CacheManager
 from app.services.video_processor import VideoProcessor
@@ -103,3 +109,90 @@ class TestFrameWrites:
 
         with pytest.raises(RuntimeError, match="disk space"):
             VideoProcessor.extract_frames(str(source), "video_7", fps_limit=30)
+
+
+class FakeEngine:
+    """Stands in for the AI engine while the previous video is still loaded."""
+
+    def __init__(self):
+        self.state = SimpleNamespace(is_busy=False)
+        self.video_width, self.video_height = 1920, 1080
+        self.loaded = []
+
+    def load_video(self, video_id, fps):
+        self.loaded.append(video_id)
+        raise RuntimeError("No SAM 2 model is active.")
+
+
+class FakeUpload:
+    def __init__(self, path: Path):
+        self.filename = path.name
+        self._data = io.BytesIO(path.read_bytes())
+
+    async def read(self, size):
+        return self._data.read(size)
+
+    async def close(self):
+        pass
+
+
+class TestUpload:
+    @pytest.fixture
+    def engine(self, monkeypatch):
+        fake = FakeEngine()
+        module = ModuleType("app.api.websockets")
+        module.ai_engine = fake
+        monkeypatch.setitem(sys.modules, "app.api.websockets", module)
+        # Other tests leave a session token set, and these requests carry none.
+        monkeypatch.setattr(security, "_session_token", None)
+        return fake
+
+    @pytest.fixture
+    def upload(self, tmp_path, engine):
+        from app.api.routes import upload_video
+
+        source = make_video(tmp_path / "clip.mp4", frames=4, fps=24)
+        request = SimpleNamespace(headers={}, query_params={})
+        return lambda: asyncio.run(upload_video(request, FakeUpload(source)))
+
+    def test_returns_the_new_videos_size_without_a_model(self, upload):
+        result = upload()
+
+        assert (result["width"], result["height"]) == (64, 48)
+        assert result["warning"]
+
+    @pytest.mark.parametrize("error", [cv2.error("boom"), OSError("boom")])
+    def test_a_failed_extraction_says_so_and_leaves_no_session(self, upload, monkeypatch, error):
+        def fail(*_args):
+            raise error
+
+        monkeypatch.setattr(VideoProcessor, "extract_frames", fail)
+
+        result = upload()
+
+        assert result["status"] == "error"
+        assert "boom" in result["message"]
+        assert CacheManager.list_sessions() == []
+
+    def test_uploads_within_one_second_get_distinct_sessions(self, upload, monkeypatch):
+        monkeypatch.setattr(time, "time", lambda: 1000.0)
+
+        assert upload()["video_id"] != upload()["video_id"]
+
+    def test_is_refused_if_a_job_started_during_the_import(self, upload, engine, monkeypatch):
+        from fastapi import HTTPException
+
+        extract = VideoProcessor.extract_frames
+
+        def extract_while_tracking_starts(*args):
+            engine.state.is_busy = True
+            return extract(*args)
+
+        monkeypatch.setattr(VideoProcessor, "extract_frames", extract_while_tracking_starts)
+
+        with pytest.raises(HTTPException) as refused:
+            upload()
+
+        assert refused.value.status_code == 409
+        assert engine.loaded == []
+        assert CacheManager.list_sessions() == []
