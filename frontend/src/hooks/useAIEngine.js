@@ -115,6 +115,9 @@ export function useAIEngine() {
   const displayedFrameRef = useRef(0);
   const requestMaskTimerRef = useRef(null);
   const pendingImportRef = useRef(null);
+  // Only the newest upload may set the session or drive the progress overlay.
+  const uploadSeqRef = useRef(0);
+  const uploadingRef = useRef(false);
 
   const showMask = useCallback((bitmap) => {
     masks.pin(bitmap);
@@ -173,6 +176,8 @@ export function useAIEngine() {
           break;
 
         case 'extract_progress':
+          // A superseded extraction keeps reporting; it must not reopen the overlay.
+          if (!uploadingRef.current) break;
           setUploadProgress({
             phase: 'extracting',
             percent: data.progress ?? 0,
@@ -524,6 +529,10 @@ export function useAIEngine() {
    * progress bar with `Math.random()`. XMLHttpRequest can.
    */
   const uploadVideo = useCallback((file) => new Promise((resolve) => {
+    uploadSeqRef.current += 1;
+    const seq = uploadSeqRef.current;
+    const superseded = () => seq !== uploadSeqRef.current;
+    uploadingRef.current = true;
     setUploadProgress({ phase: 'uploading', percent: 0, detail: 'Uploading video...' });
     // The previous clip's session ends here, whether or not this upload succeeds.
     setVideoId(null);
@@ -540,7 +549,7 @@ export function useAIEngine() {
     Object.entries(headers).forEach(([key, value]) => request.setRequestHeader(key, value));
 
     request.upload.onprogress = (event) => {
-      if (!event.lengthComputable) return;
+      if (!event.lengthComputable || superseded()) return;
       setUploadProgress({
         phase: 'uploading',
         percent: Math.round((event.loaded / event.total) * 100),
@@ -549,12 +558,23 @@ export function useAIEngine() {
     };
 
     request.upload.onload = () => {
+      if (superseded()) return;
       setUploadProgress({ phase: 'extracting', percent: 0, detail: 'Extracting frames...' });
     };
 
     request.onload = () => {
       let data = null;
       try { data = JSON.parse(request.responseText); } catch { /* handled below */ }
+
+      if (superseded()) {
+        // The backend loaded this older clip on its way out; load the newest again.
+        if (data?.status === 'success' && videoIdRef.current) {
+          send({ action: 'set_video_id', video_id: videoIdRef.current });
+        }
+        resolve(null);
+        return;
+      }
+      uploadingRef.current = false;
 
       if (request.status >= 400 || !data || data.status !== 'success') {
         const message = data?.message || data?.detail || `Upload failed (HTTP ${request.status})`;
@@ -572,11 +592,18 @@ export function useAIEngine() {
       send({ action: 'set_video_id', video_id: data.video_id });
 
       if (data.warning) setLastError(data.warning);
-      setTimeout(() => setUploadProgress({ phase: 'idle', percent: 0, detail: '' }), 400);
+      setTimeout(() => {
+        if (!superseded()) setUploadProgress({ phase: 'idle', percent: 0, detail: '' });
+      }, 400);
       resolve(data);
     };
 
     request.onerror = () => {
+      if (superseded()) {
+        resolve(null);
+        return;
+      }
+      uploadingRef.current = false;
       setUploadProgress({ phase: 'idle', percent: 0, detail: '' });
       setLastError('Could not reach the backend. Is it still running?');
       resolve(null);
