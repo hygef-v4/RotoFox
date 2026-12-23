@@ -7,13 +7,23 @@ the class of defect that needs a test rather than a code review.
 
 from __future__ import annotations
 
+import asyncio
+import json
+import subprocess
+import sys
+import types
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
+import torch
 
+from app.services import ai_engine
 from app.services.ai_engine import AIEngine
+from app.services.cache_manager import CacheManager
+from app.services.exporters import ExportWriterError, FFmpegWriter, PngSequenceWriter
+from app.services.matting_engine import MattingEngine
 
 
 @pytest.fixture
@@ -122,3 +132,242 @@ class TestReadMatte:
 
     def test_missing_file_returns_none(self, tmp_path: Path):
         assert AIEngine._read_matte(tmp_path / "nope.png", (16, 16)) is None
+
+
+# ── End-to-end exports ────────────────────────────────────────────────────
+#
+# Real ffmpeg, tiny clips. Images go through Python file IO here because
+# cv2.imread/imwrite cannot open non-ASCII paths on Windows.
+
+SOURCE_BGR = (40, 40, 200)
+
+
+def save_png(path: Path, image: np.ndarray, ext: str = ".png") -> None:
+    path.write_bytes(cv2.imencode(ext, image)[1].tobytes())
+
+
+def load_png(path: Path) -> np.ndarray:
+    return cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+
+
+def left_half(width: int, height: int) -> np.ndarray:
+    data = np.zeros((height, width), np.uint8)
+    data[:, : width // 2] = 255
+    return data
+
+
+@pytest.fixture
+def make_engine(monkeypatch):
+    """Build an engine around a synthetic cached session, with no models."""
+    monkeypatch.setattr(ai_engine.ModelManager, "is_downloaded", lambda _model_id: False)
+    engines = []
+
+    def build(width=64, height=64, frames=4, fps=30.0, video_id="clip", mattes=True):
+        video_dir = CacheManager.get_video_dir(video_id)
+        alpha_dir = CacheManager.get_alpha_dir(video_id)
+        frame = np.empty((height, width, 3), np.uint8)
+        frame[:] = SOURCE_BGR
+        for index in range(frames):
+            save_png(video_dir / f"{index:05d}.jpg", frame, ".jpg")
+            if mattes:
+                save_png(alpha_dir / f"{index:05d}.png", left_half(width, height))
+        engine = AIEngine(auto_init=False)
+        engine.state.reset()
+        engine.video_id = video_id
+        engine.video_width, engine.video_height, engine.video_fps = width, height, fps
+        engines.append(engine)
+        return engine
+
+    yield build
+    for engine in engines:
+        engine.state.reset()
+
+
+def export(engine: AIEngine, out: Path, **settings) -> list[dict]:
+    messages: list[dict] = []
+
+    async def send(payload):
+        messages.append(payload)
+
+    engine.state.start_export()
+    asyncio.run(engine.run_export(send, {"export_path": str(out), **settings}))
+    return messages
+
+
+def terminal(messages: list[dict]) -> dict:
+    done = ("export_completed", "export_cancelled", "export_error")
+    found = [m for m in messages if m["status"] in done]
+    assert len(found) == 1, messages
+    return found[0]
+
+
+def exported(engine: AIEngine, out: Path, **settings) -> Path:
+    result = terminal(export(engine, out, **settings))
+    assert result["status"] == "export_completed", result
+    return Path(result["file_path"])
+
+
+def probe(path: Path) -> dict:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+         "-show_entries",
+         "stream=width,height,pix_fmt,nb_read_frames,color_space,color_primaries,"
+         "color_transfer,color_range:format=duration",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    data = json.loads(result.stdout)
+    return {**data["streams"][0], **data["format"]}
+
+
+def decode_bt709(path: Path, width: int, height: int) -> np.ndarray:
+    """First frame as RGB, decoded the way a BT.709 player would."""
+    result = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1",
+         "-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgb24",
+         "-f", "rawvideo", "pipe:1"],
+        capture_output=True, check=True,
+    )
+    return np.frombuffer(result.stdout, np.uint8).reshape(height, width, 3)
+
+
+class TestOddDimensions:
+    def test_h264_output_is_made_even(self, make_engine, tmp_path):
+        engine = make_engine(101, 75)
+
+        info = probe(exported(engine, tmp_path / "out", format="mp4", type="solid"))
+
+        assert (info["width"], info["height"], info["pix_fmt"]) == (100, 74, "yuv420p")
+
+    def test_prores_and_png_keep_the_source_size(self, make_engine, tmp_path):
+        engine = make_engine(101, 75)
+
+        mov = probe(exported(engine, tmp_path / "out", format="mov", type="solid"))
+        png = exported(engine, tmp_path / "out", format="png", type="solid")
+
+        assert (mov["width"], mov["height"]) == (101, 75)
+        assert load_png(png / "00000.png").shape[:2] == (75, 101)
+
+
+class TestColour:
+    @pytest.mark.parametrize(
+        ("export_format", "export_type"),
+        [("mp4", "solid"), ("mov", "solid"), ("webm", "solid"), ("mov", "transparent"),
+         ("webm", "transparent")],
+    )
+    def test_converted_and_tagged_as_bt709(self, make_engine, tmp_path, export_format, export_type):
+        engine = make_engine()
+
+        out = exported(engine, tmp_path / "out", format=export_format, type=export_type,
+                       bg_color="green")
+
+        info = probe(out)
+        assert info.get("color_space") == "bt709"
+        assert info.get("color_primaries") == "bt709"
+        assert info.get("color_transfer") == "bt709"
+        assert info.get("color_range") == "tv"
+        rgb = decode_bt709(out, 64, 64).astype(int)
+        assert np.abs(rgb[10, 10] - SOURCE_BGR[::-1]).max() <= 4, rgb[10, 10]
+        if export_type == "solid":
+            assert np.abs(rgb[10, 50] - (0, 255, 0)).max() <= 4, rgb[10, 50]
+        else:
+            # The colour conversion must leave the alpha plane alone. FFmpeg's
+            # native VP9 decoder drops it, so ask for libvpx.
+            decoder = ["-c:v", "libvpx-vp9"] if export_format == "webm" else []
+            alpha = subprocess.run(
+                ["ffmpeg", "-v", "error", *decoder, "-i", str(out), "-frames:v", "1",
+                 "-vf", "alphaextract,format=gray", "-f", "rawvideo", "pipe:1"],
+                capture_output=True, check=True,
+            ).stdout
+            alpha = np.frombuffer(alpha, np.uint8).reshape(64, 64)
+            assert alpha[10, 10] >= 250 and alpha[10, 50] <= 5
+
+
+class _StuckProcess:
+    """Stands in for an ffmpeg that is still encoding when wait() times out."""
+
+    stdin = stderr = None
+
+    def __init__(self, path: Path, growing_waits: int, finishes: bool):
+        self.path, self.growing_waits, self.finishes = path, growing_waits, finishes
+        self.killed = False
+
+    def wait(self, timeout=None):
+        if self.killed:
+            return 1
+        if self.growing_waits:
+            self.growing_waits -= 1
+            with self.path.open("ab") as handle:
+                handle.write(b"x")
+        elif self.finishes:
+            return 0
+        raise subprocess.TimeoutExpired("ffmpeg", timeout)
+
+    def kill(self):
+        self.killed = True
+
+
+class TestFFmpegClose:
+    def _writer(self, tmp_path, **process) -> FFmpegWriter:
+        writer = FFmpegWriter.__new__(FFmpegWriter)
+        writer._path = tmp_path / "out.webm"
+        writer._process = _StuckProcess(writer._path, **process)
+        return writer
+
+    def test_slow_encode_that_keeps_writing_is_waited_for(self, tmp_path):
+        writer = self._writer(tmp_path, growing_waits=3, finishes=True)
+
+        writer.close()
+
+        assert not writer._process.killed
+
+    def test_hung_encoder_is_killed_and_reported(self, tmp_path):
+        writer = self._writer(tmp_path, growing_waits=1, finishes=False)
+
+        with pytest.raises(ExportWriterError):
+            writer.close()
+
+        assert writer._process.killed
+
+
+class TestWriteFailures:
+    def test_png_write_failure_is_reported(self, tmp_path, frame):
+        (tmp_path / "seq" / "00000.png").mkdir(parents=True)
+        writer = PngSequenceWriter(tmp_path / "seq", matte_only=False)
+
+        with pytest.raises(ExportWriterError):
+            writer.write(frame, None)
+
+
+class TestNonAsciiFolders:
+    def test_matting_reads_and_writes_under_a_vietnamese_path(self, monkeypatch, tmp_path):
+        class Processor:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def step(self, *_args, **_kwargs):
+                return None
+
+            def output_prob_to_mask(self, _prob):
+                return torch.ones(16, 16)
+
+        core = types.SimpleNamespace(InferenceCore=Processor)
+        utils = types.SimpleNamespace(gen_dilate=None, gen_erosion=None)
+        monkeypatch.setitem(sys.modules, "matanyone2", types.ModuleType("matanyone2"))
+        monkeypatch.setitem(sys.modules, "matanyone2.inference", types.ModuleType("inference"))
+        monkeypatch.setitem(sys.modules, "matanyone2.inference.inference_core", core)
+        monkeypatch.setitem(sys.modules, "matanyone2.utils", types.ModuleType("utils"))
+        monkeypatch.setitem(sys.modules, "matanyone2.utils.inference_utils", utils)
+
+        base = tmp_path / "Hưng ảnh"
+        base.mkdir()
+        save_png(base / "00000.jpg", np.zeros((16, 16, 3), np.uint8), ".jpg")
+        matting = MattingEngine(torch.device("cpu"))
+        matting._model = object()
+
+        matting.refine_sequence(
+            [base / "00000.jpg"], np.full((16, 16), 255, np.uint8), base / "out", 0,
+            n_warmup=0, erode=0, dilate=0,
+        )
+
+        assert load_png(base / "out" / "00000.png")[0, 0] == 255
