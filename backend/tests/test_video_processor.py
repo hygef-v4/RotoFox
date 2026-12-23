@@ -35,17 +35,17 @@ class TestExtractFrames:
     def test_extracts_every_frame_below_the_fps_limit(self, tmp_path):
         source = make_video(tmp_path / "clip.mp4", frames=20, fps=24)
 
-        count, effective_fps = VideoProcessor.extract_frames(str(source), "video_1", fps_limit=30)
+        count, effective_fps, stride = VideoProcessor.extract_frames(str(source), "video_1", fps_limit=30)
 
-        assert count == 20
+        assert (count, stride) == (20, 1)
         assert effective_fps == pytest.approx(24, abs=0.5)
 
     def test_decimates_above_the_fps_limit(self, tmp_path):
         source = make_video(tmp_path / "fast.mp4", frames=60, fps=60)
 
-        count, effective_fps = VideoProcessor.extract_frames(str(source), "video_2", fps_limit=30)
+        count, effective_fps, stride = VideoProcessor.extract_frames(str(source), "video_2", fps_limit=30)
 
-        assert count == 30
+        assert (count, stride) == (30, 2)
         assert effective_fps == pytest.approx(30, abs=0.5)
 
     def test_writes_zero_padded_sequential_filenames(self, tmp_path):
@@ -154,6 +154,19 @@ class TestUpload:
         source = make_video(tmp_path / "clip.mp4", frames=4, fps=24)
         request = SimpleNamespace(headers={}, query_params={})
         return lambda: asyncio.run(upload_video(request, FakeUpload(source)))
+
+    def test_reports_how_extracted_frames_map_to_source_frames(self, tmp_path, engine):
+        from app.api.routes import upload_video
+
+        source = make_video(tmp_path / "fast.mp4", frames=60, fps=60)
+        request = SimpleNamespace(headers={}, query_params={})
+
+        result = asyncio.run(upload_video(request, FakeUpload(source)))
+
+        assert result["source_fps"] == pytest.approx(60, abs=0.5)
+        assert result["frame_stride"] == 2
+        assert result["fps"] == pytest.approx(30, abs=0.5)
+        assert result["frames_count"] == 30
 
     def test_returns_the_new_videos_size_without_a_model(self, upload):
         result = upload()

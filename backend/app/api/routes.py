@@ -159,7 +159,7 @@ async def upload_video(request: Request, file: UploadFile = File(...)) -> dict[s
         )
 
     try:
-        frames_count, effective_fps = await run_in_threadpool(
+        frames_count, effective_fps, frame_stride = await run_in_threadpool(
             VideoProcessor.extract_frames, str(video_path), video_id, 30, on_progress
         )
     except (RuntimeError, cv2.error, OSError) as exc:
@@ -192,6 +192,8 @@ async def upload_video(request: Request, file: UploadFile = File(...)) -> dict[s
         "video_id": video_id,
         "frames_count": frames_count,
         "fps": effective_fps,
+        "source_fps": effective_fps * frame_stride,
+        "frame_stride": frame_stride,
         "width": width,
         "height": height,
         "warning": warning,

@@ -64,7 +64,7 @@ class VideoProcessor:
         video_id: str,
         fps_limit: int = 30,
         on_progress: ProgressCallback | None = None,
-    ) -> tuple[int, float]:
+    ) -> tuple[int, float, int]:
         """Extract frames to the session cache as JPEGs.
 
         Args:
@@ -77,7 +77,8 @@ class VideoProcessor:
                 this worker thread, so implementations must be thread-safe.
 
         Returns:
-            ``(frame_count, effective_fps)``.
+            ``(frame_count, effective_fps, frame_stride)``, where extracted
+            frame ``i`` is source frame ``i * frame_stride``.
 
         Raises:
             RuntimeError: If OpenCV cannot open the video, it contains no
@@ -159,7 +160,7 @@ class VideoProcessor:
                 "Extracted %d frames to %s (effective %.2f fps)",
                 frame_count, video_dir, effective_fps,
             )
-            return frame_count, effective_fps
+            return frame_count, effective_fps, frame_interval
         finally:
             cap.release()
             del cap
