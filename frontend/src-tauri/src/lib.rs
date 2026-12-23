@@ -514,10 +514,20 @@ fn source_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// True when both trees hold the same files with the same bytes. The sources are under 1 MB.
+/// A deployed `.py` that is no longer bundled is stale. Anything else there is the user's.
+fn is_python_source(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+}
+
+/// True when the deployed tree holds every bundled file with the same bytes and no other
+/// Python source. The sources are under 1 MB.
 fn same_sources(bundled: &Path, deployed: &Path) -> std::io::Result<bool> {
     let files = source_files(bundled)?;
-    if source_files(deployed)? != files {
+    if source_files(deployed)?
+        .iter()
+        .any(|file| is_python_source(file) && !files.contains(file))
+    {
         return Ok(false);
     }
     for file in files {
@@ -526,6 +536,22 @@ fn same_sources(bundled: &Path, deployed: &Path) -> std::io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Put the user's files from the deployed folder into its replacement. Hard links cost no
+/// time or space however large the files are; a volume without them gets a copy.
+fn carry_over_user_files(deployed: &Path, staging: &Path) -> std::io::Result<()> {
+    for file in source_files(deployed)? {
+        let (from, to) = (deployed.join(&file), staging.join(&file));
+        if is_python_source(&file) || to.is_file() {
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::hard_link(&from, &to).or_else(|_| fs::copy(&from, &to).map(drop))?;
+    }
+    Ok(())
 }
 
 /// Copy the backend sources to `<runtime_dir>/backend` through a sibling folder, so an
@@ -554,6 +580,15 @@ fn deploy_backend_sources(src: &Path, runtime_dir: &Path) -> std::io::Result<()>
         if package.is_dir() && !staging.join(name).is_dir() {
             copy_dir_recursive(&package, &staging.join(name))?;
         }
+    }
+
+    // A run killed between the two renames below left the only copy in `previous`.
+    if !dest.exists() && previous.exists() {
+        fs::rename(&previous, &dest)?;
+    }
+    // Before anything is moved or removed, so a failure leaves the old folder as it was.
+    if dest.exists() {
+        carry_over_user_files(&dest, &staging)?;
     }
 
     if previous.exists() {
@@ -1138,6 +1173,66 @@ mod tests {
         assert_eq!(fs::read_to_string(backend.join("main.py")).unwrap(), "v1");
         assert!(backend.join("app").join("removed.py").is_file());
         drop(_locked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_users_files_are_not_a_change_and_survive_an_upgrade() {
+        let (root, bundled, install) = upgrade_fixture("user-files");
+        let backend = install.join("runtime").join("backend");
+        let clip = backend.join("exports").join("H\u{1b0}ng").join("clip.mov");
+        write(&clip, "clip");
+
+        assert!(update_deployed_backend(&bundled, &install).unwrap());
+
+        assert_eq!(fs::read_to_string(&clip).unwrap(), "clip");
+        assert_eq!(fs::read_to_string(backend.join("main.py")).unwrap(), "v2");
+        assert!(!backend.join("app").join("removed.py").exists());
+        // The next launch finds nothing to do, although the file is not in the bundle.
+        assert!(!update_deployed_backend(&bundled, &install).unwrap());
+
+        // A stale source is still a change.
+        write(&backend.join("app").join("stale.py"), "v1");
+        assert!(update_deployed_backend(&bundled, &install).unwrap());
+        assert!(!backend.join("app").join("stale.py").exists());
+        assert_eq!(fs::read_to_string(&clip).unwrap(), "clip");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_carried_over_keeps_the_old_folder() {
+        let (root, bundled, install) = upgrade_fixture("carry-over");
+        let backend = install.join("runtime").join("backend");
+        // The new bundle has a file where the user has a folder.
+        write(&backend.join("exports").join("clip.mov"), "clip");
+        write(&bundled.join("exports"), "v2");
+
+        assert!(update_deployed_backend(&bundled, &install).is_err());
+
+        assert_eq!(fs::read_to_string(backend.join("main.py")).unwrap(), "v1");
+        assert_eq!(
+            fs::read_to_string(backend.join("exports").join("clip.mov")).unwrap(),
+            "clip"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_swap_that_was_cut_short_keeps_the_users_files() {
+        let (root, bundled, install) = upgrade_fixture("cut-short");
+        let runtime = install.join("runtime");
+        write(
+            &runtime.join("backend").join("exports").join("clip.mov"),
+            "clip",
+        );
+        // Killed after the old folder was moved aside, before the new one arrived.
+        fs::rename(runtime.join("backend"), runtime.join("backend.old")).unwrap();
+
+        assert!(update_deployed_backend(&bundled, &install).unwrap());
+
+        let clip = runtime.join("backend").join("exports").join("clip.mov");
+        assert_eq!(fs::read_to_string(clip).unwrap(), "clip");
+        assert!(!runtime.join("backend.old").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
