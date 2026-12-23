@@ -173,6 +173,22 @@ class AIEngine:
             self.predictor = None
             self.active_model_id = None
 
+    def rescan_models(self) -> None:
+        """Reload after the checkpoints folder changed, keeping the active model if it is there.
+
+        The video state is dropped with the old predictor; the caller reloads it.
+        """
+        with self._init_lock:
+            active = self.active_model_id
+            self.predictor = None
+            self.inference_state = None
+            MemoryManager.cleanup()
+            if SAM2_AVAILABLE and active and ModelManager.is_downloaded(active):
+                self._build_predictor(active)
+                self._initialized = True
+            else:
+                self._init_model()
+
     def _build_predictor(self, model_id: str) -> None:
         """Construct the SAM 2 video predictor for a given model id."""
         info = MODELS[model_id]

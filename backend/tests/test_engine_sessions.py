@@ -538,6 +538,33 @@ class TestHandler:
             assert engine.video_id == "video_2"
             assert engine.video_fps == 30.0
 
+    @pytest.mark.parametrize("present, expected", [
+        ({"large", "tiny"}, "tiny"),  # the active model stays, although a larger one is there
+        ({"small"}, "small"),
+    ])
+    def test_changing_the_checkpoints_folder(self, client, engine, monkeypatch, tmp_path,
+                                             present, expected):
+        monkeypatch.setattr(ModelManager, "is_downloaded",
+                            classmethod(lambda cls, model_id: model_id in present))
+        on_loop = []
+        build = engine._build_predictor
+
+        def recording_build(model_id):
+            on_loop.append(asyncio._get_running_loop() is not None)
+            build(model_id)
+
+        monkeypatch.setattr(engine, "_build_predictor", recording_build)
+        with client.websocket_connect("/ws/editor") as ws:
+            open_session(ws)
+            ws_click(ws, 0, 1)
+
+            reply = ask(ws, "set_checkpoints_dir", checkpoints_dir=str(tmp_path / "weights"))
+
+        assert reply["status"] == "system_info", reply
+        assert reply["system_info"]["active_model"] == expected
+        assert on_loop == [False], "weights must load off the event loop"
+        assert engine.inference_state["owner"] is engine.predictor
+        assert engine.inference_state["obj_ids"] == [1]
 
     def test_a_running_job_survives_garbage_collection(self, client, engine, monkeypatch):
         started = threading.Event()

@@ -288,7 +288,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             elif action == "set_checkpoints_dir":
                 try:
                     ModelManager.save_config(data.get("checkpoints_dir", ""))
-                    ai_engine._init_model()  # noqa: SLF001 - deliberate re-scan
+                    async with engine_lock:
+                        await asyncio.to_thread(ai_engine.rescan_models)
+                    try:
+                        await load_session_video()
+                    except RuntimeError as exc:
+                        logger.warning("Could not re-init video after the folder change: %s", exc)
                     info = ModelManager.get_system_info()
                     info["active_model"] = ai_engine.active_model_id
                     await send({"status": "system_info", "system_info": info})
