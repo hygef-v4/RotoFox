@@ -214,6 +214,52 @@ class TestClickPersistence:
         assert saved_objects(5) == ({1, 2}, {1, 2})
 
 
+# ── Object removal ────────────────────────────────────────────────────────
+
+
+class TestRemoveObject:
+    def test_rebuilds_the_combined_mattes_of_every_frame(self, engine):
+        click(engine, 0, 2)
+        click(engine, 3, 1)
+        track(engine)
+        refined = CacheManager.get_video_dir(VIDEO) / "refined" / "merged"
+        refined.mkdir(parents=True)
+
+        overlay, remaining = engine.remove_object(2, 4)
+
+        assert remaining == [1]
+        assert overlay_objects(overlay) == {1}
+        for frame_idx in (3, 4, 5):
+            assert saved_objects(frame_idx) == ({1}, {1})
+        for frame_idx in (0, 1, 2):
+            assert saved_objects(frame_idx) == (None, None), "nothing is left on this frame"
+        assert not refined.exists(), "a stale refined matte would put the object back in an export"
+
+    def test_works_when_sam2_no_longer_knows_the_object(self, engine, monkeypatch):
+        click(engine, 0, 1)
+        click(engine, 0, 2)
+        track(engine)
+        restarted = new_engine(monkeypatch)
+        restarted.load_video(VIDEO)
+
+        overlay, remaining = restarted.remove_object(2, 4)
+
+        assert remaining == [1]
+        assert overlay_objects(overlay) == {1}
+        assert saved_objects(4) == ({1}, {1})
+
+    def test_keeps_other_clicks_on_a_frame_sam2_does_not_report(self, engine):
+        click(engine, 0, 1)
+        click(engine, 3, 2)
+
+        overlay, _ = engine.remove_object(2, 0)
+
+        assert overlay is not None
+        assert overlay_objects(overlay) == {1}
+        assert saved_objects(0) == ({1}, {1})
+        assert saved_objects(3) == (None, None)
+
+
 # ── Prompts and mattes across model rebuilds ──────────────────────────────
 
 
@@ -311,3 +357,20 @@ def ws_click(ws, frame_idx, obj_id, points=((0.5, 0.5),)) -> dict:
 
 def open_session(ws, video_id=VIDEO) -> dict:
     return ask(ws, "set_video_id", video_id=video_id)
+
+
+class TestHandler:
+
+
+    def test_remove_object_reply_follows_the_contract(self, client):
+        with client.websocket_connect("/ws/editor") as ws:
+            open_session(ws)
+            ws_click(ws, 0, 1)
+            ws_click(ws, 0, 2)
+
+            reply = ask(ws, "remove_object", obj_id=2, frame_idx=0)
+
+            assert reply["status"] == "mask_update"
+            assert reply["remaining_objects"] == [1]
+            assert reply["removed_object"] == 2
+            assert overlay_objects(reply["mask_base64"]) == {1}

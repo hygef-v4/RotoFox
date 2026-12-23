@@ -24,6 +24,7 @@ import base64
 import contextlib
 import io
 import logging
+import shutil
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -371,7 +372,7 @@ class AIEngine:
         return self._persist_masks(frame_idx, overlay, combined, per_object)
 
     def remove_object(self, obj_id: int, frame_idx: int | None = None) -> tuple[str | None, list[int]]:
-        """Remove a mask layer and return the refreshed overlay for a frame.
+        """Remove a mask layer from every frame and return one frame's overlay.
 
         Args:
             obj_id: Layer to remove.
@@ -382,35 +383,26 @@ class AIEngine:
             None when the frame has no masks left, which the caller must
             forward so the canvas clears itself.
         """
-        if not self.inference_state or self.predictor is None:
+        if not self.video_id:
             return None, []
 
-        try:
-            remaining_ids, updated_frames = self.predictor.remove_object(
-                self.inference_state, obj_id
-            )
-        except Exception as exc:
-            logger.exception("Could not remove object %s: %s", obj_id, exc)
-            return None, sorted(self.tracked_objects)
+        # SAM 2 may not know the object (the backend restarted since it was
+        # tracked); its saved mattes have to go either way.
+        if self.inference_state and self.predictor is not None:
+            self.predictor.remove_object(self.inference_state, obj_id, need_output=False)
 
         self.tracked_objects.discard(obj_id)
-        logger.info("Removed object %s; %s remaining", obj_id, list(remaining_ids))
-
+        obj_dir = self._object_dirs().get(obj_id)
+        affected = sorted(int(p.stem) for p in obj_dir.glob("*.png")) if obj_dir else []
         self._delete_object_alpha(obj_id)
+        for index in affected:
+            self._rewrite_frame(index, exclude=(obj_id,))
+        self._discard_refined()
 
-        # SAM 2 returns a *list* of (frame_idx, masks) tuples. The original code
-        # tested `isinstance(updated_frames, dict)`, which is never true, so this
-        # method always returned None and the canvas kept showing the deleted
-        # object until the user navigated away.
-        if frame_idx is not None:
-            for updated_idx, masks in updated_frames or []:
-                if updated_idx == frame_idx:
-                    overlay, _, _ = self._render_masks(list(remaining_ids), masks)
-                    return overlay, list(remaining_ids)
-
-        # Removing the final object clears the whole state and yields an empty
-        # list; the caller still needs to be told to wipe the overlay.
-        return None, list(remaining_ids)
+        remaining = sorted((self.tracked_objects | set(self._object_dirs())) - {obj_id})
+        logger.info("Removed object %s; %s remaining", obj_id, remaining)
+        overlay = None if frame_idx is None else self._saved_overlay(frame_idx)
+        return overlay, remaining
 
     def clear_all_prompts(self) -> None:
         """Reset SAM 2 state and delete every generated mask for this video."""
@@ -418,6 +410,7 @@ class AIEngine:
             self.predictor.reset_state(self.inference_state)
         if self.video_id:
             CacheManager.clear_masks(self.video_id)
+            self._discard_refined()
         self.interaction_frames.clear()
         self.tracked_objects.clear()
         logger.info("Cleared prompts and masks for %s", self.video_id)
@@ -532,11 +525,36 @@ class AIEngine:
         """Delete the per-object matte directory for a removed layer."""
         if not self.video_id:
             return
-        import shutil
 
         obj_dir = CacheManager.get_alpha_dir(self.video_id) / f"obj{obj_id}"
         if obj_dir.exists():
             shutil.rmtree(obj_dir, ignore_errors=True)
+
+    def _rewrite_frame(self, frame_idx: int, exclude: Any = ()) -> None:
+        """Rebuild a frame's overlay and matte from the saved per-object mattes."""
+        name = f"{frame_idx:05d}.png"
+        mask_path = CacheManager.get_mask_dir(self.video_id) / name
+        alpha_path = CacheManager.get_alpha_dir(self.video_id) / name
+        saved = sorted(self._read_object_mattes(frame_idx, exclude).items())
+        layers = {obj_id: matte for obj_id, matte in saved if matte.any()}
+
+        if not layers:
+            mask_path.unlink(missing_ok=True)
+            alpha_path.unlink(missing_ok=True)
+            return
+
+        overlay_b64, combined = self._compose(layers)
+        mask_path.write_bytes(base64.b64decode(overlay_b64))
+        cv2.imwrite(str(alpha_path), combined)
+
+    def _saved_overlay(self, frame_idx: int) -> str | None:
+        """Return the saved overlay of a frame as base64, if it has one."""
+        path = CacheManager.get_mask_dir(self.video_id) / f"{frame_idx:05d}.png"
+        return base64.b64encode(path.read_bytes()).decode("utf-8") if path.exists() else None
+
+    def _discard_refined(self) -> None:
+        """Drop MatAnyone output, which would put removed masks back into an export."""
+        shutil.rmtree(CacheManager.get_video_dir(self.video_id) / "refined", ignore_errors=True)
 
     def _clear_stale_non_cond_memory(self, start_frame: int, reverse: bool = False) -> None:
         """Drop cached non-conditioning outputs in the direction of propagation.

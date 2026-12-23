@@ -286,8 +286,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             elif action == "remove_object":
                 frame_idx = int(data.get("frame_idx", 0))
                 try:
+                    obj_id = int(data.get("obj_id", 1))
                     mask_b64, remaining = await asyncio.to_thread(
-                        ai_engine.remove_object, int(data.get("obj_id", 1)), frame_idx
+                        ai_engine.remove_object, obj_id, frame_idx
                     )
                     # Always sent, including when the mask is None, so the canvas
                     # clears the removed layer instead of leaving it on screen.
@@ -296,6 +297,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         "frame": frame_idx,
                         "mask_base64": mask_b64,
                         "remaining_objects": remaining,
+                        "removed_object": obj_id,
                     })
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("remove_object failed")
