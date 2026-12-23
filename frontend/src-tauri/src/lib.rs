@@ -371,6 +371,13 @@ fn spawn_backend_process(launch: RuntimeLaunch, info: &BackendInfo) -> std::io::
         }
     };
 
+    // Portable and offline builds ship `checkpoints/` beside this executable.
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(exe_dir) = current_exe.parent() {
+            cmd.env("ROTOFOX_APP_DIR", exe_dir);
+        }
+    }
+
     cmd.env("ROTOFOX_PORT", info.port.to_string())
         .env("ROTOFOX_TOKEN", &info.token)
         .stdout(Stdio::piped())
