@@ -24,6 +24,7 @@ import base64
 import contextlib
 import io
 import logging
+import shutil
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -43,6 +44,8 @@ from app.services.exporters import (
     OpenCvWriter,
     PngSequenceWriter,
     find_ffmpeg,
+    read_image,
+    write_image,
 )
 from app.services.matting_engine import MatAnyoneUnavailable, MattingEngine
 from app.services.memory_manager import MemoryManager
@@ -766,6 +769,9 @@ class AIEngine:
             return None
 
         refined_root = video_dir / "refined"
+        # Mattes left by an earlier export must not be mixed into this one.
+        if refined_root.exists():
+            shutil.rmtree(refined_root)
         merged_dir = refined_root / "merged"
         merged_dir.mkdir(parents=True, exist_ok=True)
 
@@ -796,13 +802,14 @@ class AIEngine:
             per_object_dirs: list[Path] = []
 
             for position, obj_dir in enumerate(object_dirs, start=1):
-                mattes = sorted(obj_dir.glob("*.png"))
-                if not mattes:
-                    continue
-
-                seed_index = int(mattes[0].stem)
-                seed = cv2.imread(str(mattes[0]), cv2.IMREAD_GRAYSCALE)
-                if seed is None:
+                # Seed from the first frame that shows the object. Tracking also
+                # writes empty mattes for frames where it is not there yet.
+                for path in sorted(obj_dir.glob("*.png")):
+                    seed = read_image(path, cv2.IMREAD_GRAYSCALE)
+                    if seed is not None and seed.any():
+                        seed_index = int(path.stem)
+                        break
+                else:
                     continue
 
                 # Refine from the first annotated frame onwards. Seeding frame 0
@@ -844,20 +851,21 @@ class AIEngine:
             # Merge layers by taking the strongest alpha at each pixel.
             def merge() -> None:
                 frame_names = sorted(
-                    {p.name for d in per_object_dirs for p in d.glob("*.png")}
+                    {p.name for d in (*object_dirs, *per_object_dirs) for p in d.glob("*.png")}
                 )
                 for name in frame_names:
                     accumulator: np.ndarray | None = None
-                    for directory in per_object_dirs:
-                        candidate = directory / name
+                    for obj_dir in object_dirs:
+                        # An object without a refined matte here keeps its SAM 2 one.
+                        candidate = refined_root / obj_dir.name / name
                         if not candidate.exists():
-                            continue
-                        matte = cv2.imread(str(candidate), cv2.IMREAD_GRAYSCALE)
+                            candidate = obj_dir / name
+                        matte = read_image(candidate, cv2.IMREAD_GRAYSCALE)
                         if matte is None:
                             continue
                         accumulator = matte if accumulator is None else np.maximum(accumulator, matte)
                     if accumulator is not None:
-                        cv2.imwrite(str(merged_dir / name), accumulator)
+                        write_image(merged_dir / name, accumulator)
 
             await asyncio.to_thread(merge)
             logger.info("MatAnyone refinement complete: %s", merged_dir)

@@ -371,3 +371,80 @@ class TestNonAsciiFolders:
         )
 
         assert load_png(base / "out" / "00000.png")[0, 0] == 255
+
+
+class _FakeMatting:
+    """Copies the seed mask to every frame, like a matting model that never moves."""
+
+    def __init__(self, silent: tuple[str, ...] = ()):
+        self.seeds: dict[str, int] = {}
+        self.silent = silent
+
+    def load(self, _checkpoint):
+        pass
+
+    def unload(self):
+        pass
+
+    def refine_sequence(self, frame_paths, seed_mask, output_dir, start_index, **_kwargs):
+        self.seeds[output_dir.name] = start_index
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if output_dir.name not in self.silent:
+            for offset in range(len(frame_paths)):
+                save_png(output_dir / f"{start_index + offset:05d}.png", seed_mask)
+        return len(frame_paths)
+
+
+class TestRefinement:
+    @pytest.fixture
+    def engine(self, make_engine, monkeypatch, tmp_path):
+        engine = make_engine(mattes=False)
+        monkeypatch.setattr(ai_engine.ModelManager, "is_downloaded", lambda _model_id: True)
+        monkeypatch.setattr(ai_engine.ModelManager, "checkpoint_path", lambda _model_id: tmp_path)
+        monkeypatch.setattr(ai_engine.MattingEngine, "is_available", staticmethod(lambda: True))
+        engine.matting = _FakeMatting()
+        return engine
+
+    @staticmethod
+    def _object(engine, obj_id: int, per_frame: list[np.ndarray]) -> None:
+        obj_dir = CacheManager.get_alpha_dir(engine.video_id) / f"obj{obj_id}"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        for index, matte in enumerate(per_frame):
+            save_png(obj_dir / f"{index:05d}.png", matte)
+
+    @staticmethod
+    def _mattes(engine, tmp_path) -> list[np.ndarray]:
+        out = exported(engine, tmp_path / "out", format="png", type="alpha")
+        return [load_png(p) for p in sorted(out.glob("*.png"))]
+
+    def test_seeds_from_the_first_non_empty_matte(self, engine, tmp_path):
+        empty, subject = np.zeros((64, 64), np.uint8), left_half(64, 64)
+        self._object(engine, 1, [empty, empty, subject, subject])
+
+        mattes = self._mattes(engine, tmp_path)
+
+        assert engine.matting.seeds == {"obj1": 2}
+        assert [int(m[10, 10]) for m in mattes] == [0, 0, 255, 255]
+
+    def test_object_without_a_refined_matte_keeps_its_sam_matte(self, engine, tmp_path):
+        left = left_half(64, 64)
+        self._object(engine, 1, [left] * 4)
+        self._object(engine, 2, [255 - left] * 4)
+        engine.matting = _FakeMatting(silent=("obj2",))
+
+        mattes = self._mattes(engine, tmp_path)
+
+        assert all(m[10, 10] == 255 and m[10, 50] == 255 for m in mattes)
+
+    def test_earlier_refinement_is_not_mixed_in(self, engine, tmp_path):
+        left = left_half(64, 64)
+        self._object(engine, 1, [left] * 4)
+        refined = CacheManager.get_video_dir(engine.video_id) / "refined"
+        for sub in ("merged", "obj1"):
+            (refined / sub).mkdir(parents=True)
+            save_png(refined / sub / "00002.png", np.full((64, 64), 255, np.uint8))
+        engine.matting = _FakeMatting(silent=("obj1",))
+
+        mattes = self._mattes(engine, tmp_path)
+
+        assert all(m[10, 50] == 0 for m in mattes)
