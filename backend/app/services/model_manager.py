@@ -355,6 +355,13 @@ class ModelManager:
                             last_percent = percent
                             await on_progress_callback(percent, downloaded, total_size)
 
+            # read() returns b"" on a dropped connection, exactly as at the end.
+            if total_size > 0 and downloaded != total_size:
+                raise RuntimeError(
+                    f"Download of {info['name']} was interrupted: received {downloaded} "
+                    f"of {total_size} bytes. Please try again."
+                )
+
             if downloaded < info["min_bytes"]:
                 raise RuntimeError(
                     f"Download of {info['name']} finished but the file is only "
