@@ -478,6 +478,33 @@ class TestHandler:
             engine.state.finish_export()
             assert ws_click(ws, 0, 1)["status"] == "received"
 
+    @pytest.mark.parametrize("clicked_then_undone", [False, True])
+    def test_tracking_without_a_prompt_asks_for_a_click(self, client, engine, monkeypatch,
+                                                        clicked_then_undone):
+        jobs = []
+
+        async def record_job(*args):
+            jobs.append(args)
+
+        monkeypatch.setattr(engine, "run_propagation", record_job)
+        with client.websocket_connect("/ws/editor") as ws:
+            open_session(ws)
+            if clicked_then_undone:
+                ws_click(ws, 0, 1)
+                ws_click(ws, 0, 1, points=())
+            ws.send_json({"action": "track_forward", "start_frame": 0})
+            ws.send_json({"action": "get_mask", "frame_idx": 0})
+
+            reply = receive(ws)
+
+            assert reply == {
+                "status": "tracking_error",
+                "message": "Click your subject first, then start tracking.",
+            }
+            assert receive(ws)["status"] == "mask_update"
+            assert not jobs
+            assert not engine.state.is_busy
+
     def test_a_refused_tracking_request_is_a_tracking_error(self, client, engine):
         engine.inference_state = None
         with client.websocket_connect("/ws/editor") as ws:

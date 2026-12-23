@@ -404,6 +404,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 start_frame = data.get("start_frame")
                 start_frame = _frame_index(start_frame) if start_frame is not None else None
 
+                # SAM 2 has nothing to propagate, and says so in its own terms.
+                if not ai_engine.prompts:
+                    await send({
+                        "status": "tracking_error",
+                        "message": "Click your subject first, then start tracking.",
+                    })
+                    continue
+
                 ai_engine.state.start_tracking(data.get("video_id"), total_frames)
                 _spawn(ai_engine.run_propagation(send, start_frame, reverse))
 
