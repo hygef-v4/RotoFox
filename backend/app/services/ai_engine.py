@@ -1013,6 +1013,10 @@ class AIEngine:
                 for name in frame_names:
                     accumulator: np.ndarray | None = None
                     for obj_dir in object_dirs:
+                        # MatAnyone refines every frame from its seed. Where the saved
+                        # matte was undone, the editor shows nothing, so neither may we.
+                        if not (obj_dir / name).exists():
+                            continue
                         # An object without a refined matte here keeps its SAM 2 one.
                         candidate = refined_root / obj_dir.name / name
                         if not candidate.exists():

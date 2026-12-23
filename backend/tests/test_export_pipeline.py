@@ -649,6 +649,47 @@ class TestRefinement:
 
         assert all(m[10, 50] == 0 for m in mattes)
 
+    @staticmethod
+    def _tracked(engine, objects: dict[int, list[np.ndarray]]) -> None:
+        """Save per-object and combined mattes, as tracking leaves them."""
+        for obj_id, per_frame in objects.items():
+            TestRefinement._object(engine, obj_id, per_frame)
+        alpha_dir = CacheManager.get_alpha_dir(engine.video_id)
+        for index, layers in enumerate(zip(*objects.values(), strict=True)):
+            save_png(alpha_dir / f"{index:05d}.png", np.maximum.reduce(layers))
+
+    @staticmethod
+    def _undo(engine, frame_idx: int, obj_id: int) -> None:
+        """The editor's undo of the only click an object has on a frame."""
+        engine.prompts[(frame_idx, obj_id)] = {}
+        engine.clear_frame_prompts(frame_idx, obj_id)
+
+    def test_an_undone_matte_is_not_restored_by_refinement(self, engine, tmp_path):
+        self._tracked(engine, {1: [left_half(64, 64)] * 4})
+        self._undo(engine, 2, 1)
+
+        mattes = self._mattes(engine, tmp_path)
+
+        assert [int(m.max()) for m in mattes] == [255, 255, 0, 255]
+
+    def test_undoing_one_object_leaves_the_other_on_that_frame(self, engine, tmp_path):
+        left = left_half(64, 64)
+        self._tracked(engine, {1: [left] * 4, 2: [255 - left] * 4})
+        self._undo(engine, 2, 1)
+
+        mattes = self._mattes(engine, tmp_path)
+
+        assert [int(m[10, 10]) for m in mattes] == [255, 255, 0, 255]
+        assert [int(m[10, 50]) for m in mattes] == [255] * 4
+
+    def test_a_tracked_but_hidden_object_may_use_the_refined_matte(self, engine, tmp_path):
+        subject, empty = left_half(64, 64), np.zeros((64, 64), np.uint8)
+        self._tracked(engine, {1: [subject, empty, subject, empty]})
+
+        mattes = self._mattes(engine, tmp_path)
+
+        assert [int(m[10, 10]) for m in mattes] == [255] * 4
+
 
 class TestExportEnding:
     """The terminal message may only go out once the engine accepts new work."""
