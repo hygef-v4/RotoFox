@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import shutil
 import time
 from typing import Any
 
+import cv2
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from PIL import Image
 
 from app.api.connection import manager
 from app.core.paths import safe_suffix
@@ -31,6 +34,8 @@ ALLOWED_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".ogv", ".ogg", ".a
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024 * 1024  # 16 GB
 
 UPLOAD_CHUNK = 4 * 1024 * 1024  # 4 MB
+
+BUSY_DETAIL = "A tracking or export job is still running. Stop it before importing a new video."
 
 
 def _require_token(request: Request) -> None:
@@ -101,12 +106,10 @@ async def upload_video(request: Request, file: UploadFile = File(...)) -> dict[s
     from app.api.websockets import ai_engine
 
     if ai_engine.state.is_busy:
-        raise HTTPException(
-            status_code=409,
-            detail="A tracking or export job is still running. Stop it before importing a new video.",
-        )
+        raise HTTPException(status_code=409, detail=BUSY_DETAIL)
 
-    video_id = f"video_{int(time.time())}"
+    # The random suffix keeps two imports within one second in separate folders.
+    video_id = f"video_{int(time.time())}_{secrets.token_hex(4)}"
     video_dir = CacheManager.get_video_dir(video_id)
 
     # The client-supplied filename is never used to build a path. Only a
@@ -156,10 +159,10 @@ async def upload_video(request: Request, file: UploadFile = File(...)) -> dict[s
         )
 
     try:
-        frames_count, effective_fps = await run_in_threadpool(
+        frames_count, effective_fps, frame_stride = await run_in_threadpool(
             VideoProcessor.extract_frames, str(video_path), video_id, 30, on_progress
         )
-    except RuntimeError as exc:
+    except (RuntimeError, cv2.error, OSError) as exc:
         shutil.rmtree(video_dir, ignore_errors=True)
         logger.error("Frame extraction failed: %s", exc)
         return {"status": "error", "message": str(exc)}
@@ -167,6 +170,15 @@ async def upload_video(request: Request, file: UploadFile = File(...)) -> dict[s
     # Keep a few previous sessions instead of wiping every one on each import,
     # so reopening an earlier clip still finds its masks.
     await run_in_threadpool(CacheManager.prune_sessions, 3, video_id)
+
+    # From the new frames: the engine keeps the previous video's size when SAM 2 cannot load.
+    with Image.open(CacheManager.get_frame_path(video_id, 0)) as first_frame:
+        width, height = first_frame.size
+
+    # A long upload leaves time for a job to start, and load_video would replace its state.
+    if ai_engine.state.is_busy:
+        shutil.rmtree(video_dir, ignore_errors=True)
+        raise HTTPException(status_code=409, detail=BUSY_DETAIL)
 
     warning = None
     try:
@@ -180,8 +192,10 @@ async def upload_video(request: Request, file: UploadFile = File(...)) -> dict[s
         "video_id": video_id,
         "frames_count": frames_count,
         "fps": effective_fps,
-        "width": ai_engine.video_width,
-        "height": ai_engine.video_height,
+        "source_fps": effective_fps * frame_stride,
+        "frame_stride": frame_stride,
+        "width": width,
+        "height": height,
         "warning": warning,
         "message": "Video uploaded and frames extracted successfully.",
     }

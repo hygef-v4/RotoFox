@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.core import security
 from app.core.paths import safe_id, safe_suffix
 from app.services.cache_manager import CacheManager
 
@@ -88,3 +89,12 @@ class TestCacheRetention:
         assert (directory / "00000.jpg").exists(), "Frames must survive a mask reset"
         assert not (CacheManager.get_mask_dir(video_id) / "00000.png").exists()
         assert not (CacheManager.get_alpha_dir(video_id) / "00000.png").exists()
+
+
+class TestSessionToken:
+    def test_a_non_ascii_token_is_rejected_rather_than_crashing(self, monkeypatch):
+        # secrets.compare_digest raises TypeError on non-ASCII str, turning a 401 into a 500.
+        monkeypatch.setattr(security, "_session_token", "expected")
+
+        assert security.verify_token("s\u00e9cret") is False
+        assert security.verify_token("expected") is True

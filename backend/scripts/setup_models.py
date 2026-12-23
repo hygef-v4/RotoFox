@@ -71,6 +71,12 @@ def download(model_id: str, checkpoints_dir: Path) -> bool:
                         )
         print()
 
+        # read() returns b"" on a dropped connection, exactly as at the end.
+        if total > 0 and done != total:
+            part.unlink(missing_ok=True)
+            print(f"[ERROR] Download was interrupted: received {done} of {total} bytes.")
+            return False
+
         if done < info["min_bytes"]:
             part.unlink(missing_ok=True)
             print(f"[ERROR] Download finished but is only {done / 1024**2:.1f} MB — too small to be valid.")
