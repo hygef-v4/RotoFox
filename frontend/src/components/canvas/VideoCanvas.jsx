@@ -401,12 +401,12 @@ const VideoCanvas = ({
   const handleMouseDown = useCallback((event) => {
     event.preventDefault();
     if (!videoUrl) return;
-    const { x, y, inBars } = getCoords(event);
-    if (inBars) return;
     if (isPlayingRef.current) {
       onPlayToggleRef.current?.(false);
       return;
     }
+    const { x, y, inBars } = getCoords(event);
+    if (inBars) return;
     // The backend refuses prompts during a job, so none may enter the history.
     if (locked) return;
 
