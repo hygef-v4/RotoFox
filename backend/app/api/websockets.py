@@ -55,6 +55,8 @@ CLOSE_TRY_AGAIN_LATER = 1013
 MUTATING_ACTIONS = frozenset(
     {"load_model", "set_checkpoints_dir", "click", "clear_clicks", "remove_object"}
 )
+# These act on the engine's loaded video, which must be the one this session shows.
+VIDEO_ACTIONS = frozenset({"click", "clear_clicks", "remove_object", "track_forward", "export"})
 BUSY_REPLY = {"status": "error", "code": "busy", "message": "Please wait for the current job to finish."}
 # A failed action replies "error", except where the UI is waiting on a specific status.
 FAILURE_STATUS = {"track_forward": "tracking_error", "export": "export_error"}
@@ -183,6 +185,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             if action in MUTATING_ACTIONS and ai_engine.state.is_busy:
                 await send(BUSY_REPLY)
                 continue
+
+            # With no active model an import cannot be loaded, and the engine
+            # still holds the previous video.
+            other_video = session_video_id is not None and session_video_id != ai_engine.video_id
+            if other_video and action in VIDEO_ACTIONS:
+                raise RuntimeError("This video is not loaded. Activate a SAM 2 model in the Model Hub.")
 
             # ── Session ───────────────────────────────────────────────────
             if action == "set_video_id":
@@ -419,7 +427,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             # ── Masks ─────────────────────────────────────────────────────
             elif action == "get_mask":
                 frame_idx = int(data.get("frame_idx", 0))
-                if not ai_engine.video_id:
+                if not ai_engine.video_id or other_video:
                     await send({"status": "mask_update", "frame": frame_idx, "mask_base64": None})
                     continue
 

@@ -30,7 +30,7 @@ from app.api.connection import ConnectionManager
 from app.core import security
 from app.core.engine_state import EngineState
 from app.services import ai_engine as ai_engine_module
-from app.services import model_manager
+from app.services import cache_manager, model_manager
 from app.services.ai_engine import AIEngine
 from app.services.cache_manager import CacheManager
 from app.services.model_manager import ModelManager
@@ -584,3 +584,45 @@ class TestHandler:
             gc.collect()
 
             assert job[0]() is not None, "the event loop only holds a weak reference to tasks"
+
+
+class TestNonAsciiDataFolder:
+    def test_masks_survive_a_vietnamese_profile_name(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cache_manager, "cache_dir", lambda: tmp_path / "Hưng ảnh")
+        write_frames()
+        engine = new_engine(monkeypatch)
+        engine.load_video(VIDEO)
+
+        click(engine, 0, 1)
+        click(engine, 0, 2)
+        engine.remove_object(1, 0)
+
+        assert overlay_objects(engine._saved_overlay(0)) == {2}
+        assert set(engine._read_object_mattes(0)) == {2}
+        assert (CacheManager.get_alpha_dir(VIDEO) / "00000.png").exists()
+
+
+class TestSessionVideoNotLoaded:
+    """A clip imported while no model is active leaves the engine on the previous one."""
+
+    @pytest.mark.parametrize(("action", "status"), [
+        ("clear_clicks", "error"),
+        ("remove_object", "error"),
+        ("click", "error"),
+        ("track_forward", "tracking_error"),
+        ("export", "export_error"),
+    ])
+    def test_the_previous_video_is_left_alone(self, client, engine, action, status):
+        click(engine, 0, 1)
+        engine.predictor = None
+        write_frames("video_2")
+        with client.websocket_connect("/ws/editor") as ws:
+            assert open_session(ws, "video_2")["status"] == "error"  # no active model
+            assert receive(ws)["status"] == "video_loaded"
+
+            reply = ask(ws, action, frame_idx=0, obj_id=1, points=[[0.5, 0.5]], labels=[1])
+
+            assert reply["status"] == status, reply
+            assert saved_objects(0) == ({1}, {1})
+            assert not engine.state.is_busy
+            assert ask(ws, "get_mask", frame_idx=0)["mask_base64"] is None
