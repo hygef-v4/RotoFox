@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import logging
 import os
 import platform
@@ -155,9 +154,20 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     logger.info("Editor connected")
     session_video_id: str | None = None
+    # A finished download loads its model beside the message loop.
+    engine_lock = asyncio.Lock()
 
     async def send(payload: dict[str, Any]) -> None:
         await websocket.send_json(payload)
+
+    async def load_session_video() -> None:
+        """Load the linked video if the current model has no state for it."""
+        async with engine_lock:
+            video_id = session_video_id or ai_engine.video_id
+            if not video_id or ai_engine.predictor is None or ai_engine.state.is_busy:
+                return
+            if ai_engine.inference_state is None or ai_engine.video_id != video_id:
+                await asyncio.to_thread(ai_engine.load_video, video_id)
 
     action: str | None = None
 
@@ -194,8 +204,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                                 "status": "error",
                                 "message": "No SAM 2 model is active. Activate one in the Model Hub.",
                             })
-                        elif ai_engine.inference_state is None or ai_engine.video_id != video_id:
-                            await asyncio.to_thread(ai_engine.load_video, video_id)
+                        else:
+                            await load_session_video()
                     await send({
                         "status": "video_loaded",
                         "video_id": video_id,
@@ -232,11 +242,19 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 async def do_download(_mid=model_id) -> None:
                     try:
                         await ModelManager.download_model_async(_mid, report)
-                        # A running export unloads the model and restores it itself.
-                        if (ai_engine.predictor is None and _mid in TRACKING_MODEL_IDS
-                                and not ai_engine.state.is_busy):
-                            with contextlib.suppress(Exception):
-                                await asyncio.to_thread(ai_engine.load_model, _mid)
+                        if _mid in TRACKING_MODEL_IDS:
+                            try:
+                                activated = False
+                                async with engine_lock:
+                                    # A running export unloads the model and restores it itself.
+                                    if ai_engine.predictor is None and not ai_engine.state.is_busy:
+                                        await asyncio.to_thread(ai_engine.load_model, _mid)
+                                        activated = True
+                                if activated:
+                                    # A video imported before any model existed.
+                                    await load_session_video()
+                            except Exception:  # noqa: BLE001 - the download itself succeeded
+                                logger.exception("Could not activate %s after downloading it", _mid)
                         await send({"status": "download_completed", "model_id": _mid})
                     except DownloadCancelled:
                         await send({"status": "download_cancelled", "model_id": _mid})
@@ -256,12 +274,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             elif action == "load_model":
                 model_id = data.get("model_id")
                 try:
-                    await asyncio.to_thread(ai_engine.load_model, model_id)
-                    if ai_engine.video_id:
-                        try:
-                            await asyncio.to_thread(ai_engine.load_video, ai_engine.video_id)
-                        except RuntimeError as exc:
-                            logger.warning("Could not re-init video after model swap: %s", exc)
+                    async with engine_lock:
+                        await asyncio.to_thread(ai_engine.load_model, model_id)
+                    try:
+                        await load_session_video()
+                    except RuntimeError as exc:
+                        logger.warning("Could not re-init video after model swap: %s", exc)
                     await send({"status": "model_loaded", "model_id": model_id})
                 except (RuntimeError, ValueError, FileNotFoundError) as exc:
                     logger.error("load_model failed: %s", exc)

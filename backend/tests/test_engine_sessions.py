@@ -512,6 +512,32 @@ class TestHandler:
 
             assert ask(ws, "get_mask", frame_idx=0)["status"] == "mask_update"
 
+    @pytest.mark.parametrize("action, done", [
+        ("download_model", "download_completed"),
+        ("load_model", "model_loaded"),
+    ])
+    def test_the_imported_video_is_loaded_once_the_first_model_is_up(self, client, engine, monkeypatch,
+                                                                     action, done):
+        write_frames("video_2")
+        engine.predictor = engine.inference_state = engine.video_id = engine.active_model_id = None
+        with pytest.raises(RuntimeError):
+            engine.load_video("video_2", 30.0)  # what /upload does before any model exists
+
+        async def download(model_id, on_progress):
+            return None
+
+        monkeypatch.setattr(ModelManager, "download_model_async", download)
+        monkeypatch.setattr(ModelManager, "is_downloaded", classmethod(lambda cls, model_id: True))
+        with client.websocket_connect("/ws/editor") as ws:
+            assert open_session(ws, "video_2")["status"] == "error"
+            assert receive(ws)["status"] == "video_loaded"
+
+            assert ask(ws, action, model_id="tiny")["status"] == done
+
+            assert ws_click(ws, 0, 1)["status"] == "received"
+            assert engine.video_id == "video_2"
+            assert engine.video_fps == 30.0
+
 
     def test_a_running_job_survives_garbage_collection(self, client, engine, monkeypatch):
         started = threading.Event()

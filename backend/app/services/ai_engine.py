@@ -91,6 +91,7 @@ class AIEngine:
         self.video_width: int = 1280
         self.video_height: int = 720
         self.video_fps: float = 25.0
+        self._fps_by_video: dict[str, float] = {}
         self.frame_count: int = 0
         self.interaction_frames: set[int] = set()
         self.tracked_objects: set[int] = set()
@@ -233,6 +234,11 @@ class AIEngine:
         Raises:
             RuntimeError: If no model is loaded or the frame cache is empty.
         """
+        # Only /upload knows the extracted frame rate, and it has to survive a
+        # load that fails because no model is installed yet.
+        if fps and fps > 0:
+            self._fps_by_video[video_id] = fps
+
         self.ensure_initialized()
         if not SAM2_AVAILABLE or self.predictor is None:
             raise RuntimeError(
@@ -254,8 +260,7 @@ class AIEngine:
             self.video_width, self.video_height = 1280, 720
 
         self.frame_count = len(frames)
-        if fps and fps > 0:
-            self.video_fps = fps
+        self.video_fps = self._fps_by_video.get(video_id, self.video_fps)
 
         # Release the previous state before allocating a new one, or peak VRAM
         # briefly holds two full videos' worth of image features.
