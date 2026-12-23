@@ -47,6 +47,13 @@ ai_engine = AIEngine(auto_init=False)
 CLOSE_POLICY_VIOLATION = 1008
 CLOSE_TRY_AGAIN_LATER = 1013
 
+# These change state that a running job reads from its worker thread.
+# set_video_id is checked separately, and tracking and export have their own replies.
+MUTATING_ACTIONS = frozenset(
+    {"load_model", "set_checkpoints_dir", "click", "clear_clicks", "remove_object"}
+)
+BUSY_REPLY = {"status": "error", "code": "busy", "message": "Please wait for the current job to finish."}
+
 
 def _open_in_file_manager(path: Path) -> None:
     """Reveal a directory in the host file manager."""
@@ -133,21 +140,32 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             action = data.get("action")
             logger.debug("Action received: %s", action)
 
+            if action in MUTATING_ACTIONS and ai_engine.state.is_busy:
+                await send(BUSY_REPLY)
+                continue
+
             # ── Session ───────────────────────────────────────────────────
             if action == "set_video_id":
                 video_id = data.get("video_id")
                 if not video_id:
                     continue
+                # A reconnect during a job may link the video that is already
+                # loaded; that changes nothing in the engine.
+                busy = ai_engine.state.is_busy
+                if busy and video_id != ai_engine.video_id:
+                    await send(BUSY_REPLY)
+                    continue
                 session_video_id = video_id
                 try:
-                    await asyncio.to_thread(ai_engine.ensure_initialized)
-                    if ai_engine.predictor is None:
-                        await send({
-                            "status": "error",
-                            "message": "No SAM 2 model is active. Activate one in the Model Hub.",
-                        })
-                    elif ai_engine.inference_state is None or ai_engine.video_id != video_id:
-                        await asyncio.to_thread(ai_engine.load_video, video_id)
+                    if not busy:
+                        await asyncio.to_thread(ai_engine.ensure_initialized)
+                        if ai_engine.predictor is None:
+                            await send({
+                                "status": "error",
+                                "message": "No SAM 2 model is active. Activate one in the Model Hub.",
+                            })
+                        elif ai_engine.inference_state is None or ai_engine.video_id != video_id:
+                            await asyncio.to_thread(ai_engine.load_video, video_id)
                     await send({
                         "status": "video_loaded",
                         "video_id": video_id,
@@ -184,7 +202,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 async def do_download(_mid=model_id) -> None:
                     try:
                         await ModelManager.download_model_async(_mid, report)
-                        if ai_engine.predictor is None and _mid in TRACKING_MODEL_IDS:
+                        # A running export unloads the model and restores it itself.
+                        if (ai_engine.predictor is None and _mid in TRACKING_MODEL_IDS
+                                and not ai_engine.state.is_busy):
                             with contextlib.suppress(Exception):
                                 await asyncio.to_thread(ai_engine.load_model, _mid)
                         await send({"status": "download_completed", "model_id": _mid})
@@ -244,13 +264,6 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         "message": "No video is linked to this session. Import a video first.",
                     })
                     continue
-                if ai_engine.state.is_busy:
-                    await send({
-                        "status": "error",
-                        "message": "Please wait for the current job to finish.",
-                    })
-                    continue
-
                 try:
                     frame_idx = int(data.get("frame_idx", 0))
                     obj_id = int(data.get("obj_id", 1))
@@ -314,13 +327,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             elif action == "track_forward":
                 if ai_engine.state.is_busy:
                     await send({
-                        "status": "error",
+                        "status": "tracking_error",
                         "message": "A job is already running. Stop it before starting another.",
                     })
                     continue
-                if ai_engine.inference_state is None:
+                if ai_engine.inference_state is None or ai_engine.predictor is None:
                     await send({
-                        "status": "error",
+                        "status": "tracking_error",
                         "message": "No video is loaded. Import a video and click your subject first.",
                     })
                     continue

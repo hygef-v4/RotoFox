@@ -442,3 +442,41 @@ class TestHandler:
             assert reply["remaining_objects"] == [1]
             assert reply["removed_object"] == 2
             assert overlay_objects(reply["mask_base64"]) == {1}
+
+    @pytest.mark.parametrize("action, fields, status", [
+        ("click", {"frame_idx": 0, "points": [[0.5, 0.5]], "labels": [1]}, "error"),
+        ("clear_clicks", {"frame_idx": 0}, "error"),
+        ("remove_object", {"frame_idx": 0, "obj_id": 1}, "error"),
+        ("load_model", {"model_id": "tiny"}, "error"),
+        ("set_checkpoints_dir", {"checkpoints_dir": ""}, "error"),
+        ("set_video_id", {"video_id": "video_2"}, "error"),
+        ("track_forward", {}, "tracking_error"),
+        ("export", {}, "export_error"),
+    ])
+    def test_nothing_mutates_the_engine_while_a_job_runs(self, client, engine, action, fields, status):
+        write_frames("video_2")
+        with client.websocket_connect("/ws/editor") as ws:
+            open_session(ws)
+            ws_click(ws, 0, 1)
+            before = (engine.predictor, engine.inference_state, engine.video_id, set(engine.tracked_objects))
+            engine.state.start_export()
+
+            reply = ask(ws, action, **fields)
+
+            assert reply["status"] == status, reply
+            if status == "error":
+                assert reply["code"] == "busy"
+            assert before == (engine.predictor, engine.inference_state, engine.video_id,
+                              engine.tracked_objects)
+
+    def test_reconnecting_to_the_loaded_video_during_a_job_still_links_it(self, client, engine):
+        engine.state.start_export()
+        with client.websocket_connect("/ws/editor") as ws:
+            assert open_session(ws)["status"] == "video_loaded"
+            engine.state.finish_export()
+            assert ws_click(ws, 0, 1)["status"] == "received"
+
+    def test_a_refused_tracking_request_is_a_tracking_error(self, client, engine):
+        engine.inference_state = None
+        with client.websocket_connect("/ws/editor") as ws:
+            assert ask(ws, "track_forward")["status"] == "tracking_error"
