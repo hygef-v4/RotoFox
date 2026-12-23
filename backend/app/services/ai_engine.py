@@ -104,8 +104,8 @@ class AIEngine:
         self.device: torch.device = self._select_device()
         self.matting: MattingEngine = MattingEngine(self.device)
 
-        if auto_init and SAM2_AVAILABLE:
-            self._init_model()
+        if auto_init:
+            self.ensure_initialized()
 
     # ── Device and precision ──────────────────────────────────────────────
 
@@ -153,10 +153,11 @@ class AIEngine:
         with self._init_lock:
             if not self._initialized:
                 self._init_model()
+                # Only once loaded: a caller that sees this set skips the lock.
+                self._initialized = True
 
     def _init_model(self) -> None:
         """Load the best checkpoint present on disk, largest first."""
-        self._initialized = True
         found_model = next(
             (mid for mid in ("large", "base", "small", "tiny") if ModelManager.is_downloaded(mid)),
             None,
@@ -187,9 +188,9 @@ class AIEngine:
             MemoryManager.cleanup()
             if SAM2_AVAILABLE and active and ModelManager.is_downloaded(active):
                 self._build_predictor(active)
-                self._initialized = True
             else:
                 self._init_model()
+            self._initialized = True
 
     def _build_predictor(self, model_id: str) -> None:
         """Construct the SAM 2 video predictor for a given model id."""

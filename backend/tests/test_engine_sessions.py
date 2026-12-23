@@ -626,3 +626,30 @@ class TestSessionVideoNotLoaded:
             assert saved_objects(0) == ({1}, {1})
             assert not engine.state.is_busy
             assert ask(ws, "get_mask", frame_idx=0)["mask_base64"] is None
+
+
+class TestStartupRace:
+    def test_an_import_during_warm_up_waits_for_the_model(self, monkeypatch):
+        engine = new_engine(monkeypatch)
+        engine.predictor = None
+        engine._initialized = False
+        monkeypatch.setattr(ModelManager, "is_downloaded", lambda model_id: model_id == "tiny")
+        building, release = threading.Event(), threading.Event()
+
+        def slow_build(model_id):
+            building.set()
+            assert release.wait(10)
+            engine.predictor = FakePredictor()
+            engine.active_model_id = model_id
+
+        monkeypatch.setattr(engine, "_build_predictor", slow_build)
+        write_frames()
+        warm_up = threading.Thread(target=engine.ensure_initialized)
+        warm_up.start()
+        assert building.wait(10)
+        threading.Timer(0.2, release.set).start()
+
+        engine.load_video(VIDEO)
+
+        warm_up.join(10)
+        assert engine.video_id == VIDEO
