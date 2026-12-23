@@ -30,6 +30,9 @@ torchvision>=0.20.1
 hydra-core>=1.3.2
 omegaconf>=2.3.0
 iopath>=0.1.10
+# MatAnyone 2 imports both at module level.
+imageio>=2.25.0
+huggingface_hub>=0.23.0
 
 # ── System ────────────────────────────────────────────────────────────────
 # Used by the Model Hub to report installed RAM.
