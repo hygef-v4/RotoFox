@@ -337,7 +337,7 @@ class AIEngine:
             ValueError: If neither points nor a box were supplied, or the
                 point and label counts disagree.
         """
-        if not self.inference_state:
+        if not self.inference_state or self.predictor is None:
             raise RuntimeError("No video is loaded into the AI engine.")
 
         abs_points = abs_labels = abs_box = None

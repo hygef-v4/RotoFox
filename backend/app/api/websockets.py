@@ -53,6 +53,8 @@ MUTATING_ACTIONS = frozenset(
     {"load_model", "set_checkpoints_dir", "click", "clear_clicks", "remove_object"}
 )
 BUSY_REPLY = {"status": "error", "code": "busy", "message": "Please wait for the current job to finish."}
+# A failed action replies "error", except where the UI is waiting on a specific status.
+FAILURE_STATUS = {"track_forward": "tracking_error", "export": "export_error"}
 
 
 def _open_in_file_manager(path: Path) -> None:
@@ -101,6 +103,18 @@ def _resolve_openable_directory(raw: str) -> Path:
     raise ValueError(f"Refusing to open a folder outside your home directory: {candidate}")
 
 
+def _frame_index(value: Any) -> int:
+    """Parse a frame number sent by the client, rejecting ones outside the video.
+
+    Raises:
+        ValueError: If it is not a number or falls outside the loaded video.
+    """
+    frame_idx = int(value)
+    if ai_engine.frame_count and not 0 <= frame_idx < ai_engine.frame_count:
+        raise ValueError(f"Frame {frame_idx} is outside the video (0-{ai_engine.frame_count - 1}).")
+    return frame_idx
+
+
 @router.websocket("/ws/editor")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """Handle the editor's WebSocket session."""
@@ -134,8 +148,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     async def send(payload: dict[str, Any]) -> None:
         await websocket.send_json(payload)
 
-    try:
+    action: str | None = None
+
+    async def serve() -> None:
+        """Dispatch messages until the socket closes."""
+        nonlocal action, session_video_id
         while True:
+            action = None
             data = await websocket.receive_json()
             action = data.get("action")
             logger.debug("Action received: %s", action)
@@ -265,7 +284,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     })
                     continue
                 try:
-                    frame_idx = int(data.get("frame_idx", 0))
+                    frame_idx = _frame_index(data.get("frame_idx", 0))
                     obj_id = int(data.get("obj_id", 1))
                     points = data.get("points") or []
                     box = data.get("box")
@@ -295,7 +314,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await asyncio.to_thread(ai_engine.clear_all_prompts)
                     await send({
                         "status": "mask_update",
-                        "frame": int(data.get("frame_idx", 0)),
+                        "frame": _frame_index(data.get("frame_idx", 0)),
                         "mask_base64": None,
                         "cleared": True,
                     })
@@ -304,7 +323,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await send({"status": "error", "message": str(exc)})
 
             elif action == "remove_object":
-                frame_idx = int(data.get("frame_idx", 0))
+                frame_idx = _frame_index(data.get("frame_idx", 0))
                 try:
                     obj_id = int(data.get("obj_id", 1))
                     mask_b64, remaining = await asyncio.to_thread(
@@ -341,7 +360,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 reverse = bool(data.get("reverse", False))
                 total_frames = int(data.get("total_frames") or ai_engine.frame_count or 0)
                 start_frame = data.get("start_frame")
-                start_frame = int(start_frame) if start_frame is not None else None
+                start_frame = _frame_index(start_frame) if start_frame is not None else None
 
                 ai_engine.state.start_tracking(data.get("video_id"), total_frames)
                 asyncio.create_task(ai_engine.run_propagation(send, start_frame, reverse))
@@ -392,6 +411,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             else:
                 logger.warning("Unknown action: %s", action)
 
+    try:
+        while True:
+            try:
+                await serve()
+            except WebSocketDisconnect:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one bad action must not end the session
+                logger.exception("Action %s failed", action)
+                await send({"status": FAILURE_STATUS.get(action, "error"), "message": str(exc)})
     except WebSocketDisconnect:
         logger.info("Editor disconnected")
     except Exception as exc:  # noqa: BLE001

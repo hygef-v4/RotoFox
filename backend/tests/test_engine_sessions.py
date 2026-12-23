@@ -480,3 +480,32 @@ class TestHandler:
         engine.inference_state = None
         with client.websocket_connect("/ws/editor") as ws:
             assert ask(ws, "track_forward")["status"] == "tracking_error"
+
+    @pytest.mark.parametrize("action, fields, status", [
+        ("click", {"frame_idx": "abc", "points": [[0.5, 0.5]], "labels": [1]}, "error"),
+        ("click", {"frame_idx": 6, "points": [[0.5, 0.5]], "labels": [1]}, "error"),
+        ("click", {"frame_idx": -1, "points": [[0.5, 0.5]], "labels": [1]}, "error"),
+        ("click", {"frame_idx": 0, "points": [[0.5]], "labels": [1]}, "error"),
+        ("remove_object", {"frame_idx": None, "obj_id": 1}, "error"),
+        ("get_mask", {"frame_idx": [1]}, "error"),
+        ("track_forward", {"start_frame": "abc"}, "tracking_error"),
+        ("track_forward", {"start_frame": 6}, "tracking_error"),
+    ])
+    def test_one_bad_action_gets_an_error_and_the_session_survives(self, client, engine,
+                                                                   action, fields, status):
+        with client.websocket_connect("/ws/editor") as ws:
+            open_session(ws)
+
+            assert ask(ws, action, **fields)["status"] == status
+
+            assert not engine.state.is_busy
+            assert ws_click(ws, 0, 1)["status"] == "received"
+
+    def test_a_click_with_no_predictor_does_not_disconnect(self, client, engine):
+        with client.websocket_connect("/ws/editor") as ws:
+            open_session(ws)
+            engine.predictor = None
+
+            assert ws_click(ws, 0, 1)["status"] == "error"
+
+            assert ask(ws, "get_mask", frame_idx=0)["status"] == "mask_update"
