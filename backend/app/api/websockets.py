@@ -26,6 +26,7 @@ import logging
 import os
 import platform
 import subprocess
+from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,9 @@ router = APIRouter()
 
 ai_engine = AIEngine(auto_init=False)
 
+# The event loop only holds weak references to tasks, so running jobs are kept here.
+_background_tasks: set[asyncio.Task] = set()
+
 # Close codes
 CLOSE_POLICY_VIOLATION = 1008
 CLOSE_TRY_AGAIN_LATER = 1013
@@ -55,6 +59,13 @@ MUTATING_ACTIONS = frozenset(
 BUSY_REPLY = {"status": "error", "code": "busy", "message": "Please wait for the current job to finish."}
 # A failed action replies "error", except where the UI is waiting on a specific status.
 FAILURE_STATUS = {"track_forward": "tracking_error", "export": "export_error"}
+
+
+def _spawn(coro: Coroutine[Any, Any, None]) -> None:
+    """Run a job in the background, keeping it alive until it finishes."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 def _open_in_file_manager(path: Path) -> None:
@@ -237,7 +248,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             "message": str(exc),
                         })
 
-                asyncio.create_task(do_download())
+                _spawn(do_download())
 
             elif action == "cancel_download":
                 ModelManager.cancel_download()
@@ -363,7 +374,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 start_frame = _frame_index(start_frame) if start_frame is not None else None
 
                 ai_engine.state.start_tracking(data.get("video_id"), total_frames)
-                asyncio.create_task(ai_engine.run_propagation(send, start_frame, reverse))
+                _spawn(ai_engine.run_propagation(send, start_frame, reverse))
 
             elif action == "cancel_tracking":
                 ai_engine.state.request_cancel()
@@ -377,7 +388,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     })
                     continue
                 ai_engine.state.start_export()
-                asyncio.create_task(ai_engine.run_export(send, data))
+                _spawn(ai_engine.run_export(send, data))
 
             elif action == "cancel_export":
                 ai_engine.state.request_cancel()

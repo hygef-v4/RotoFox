@@ -9,9 +9,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import gc
 import io
 import json
 import threading
+import weakref
 from pathlib import Path
 
 import anyio
@@ -509,3 +511,23 @@ class TestHandler:
             assert ws_click(ws, 0, 1)["status"] == "error"
 
             assert ask(ws, "get_mask", frame_idx=0)["status"] == "mask_update"
+
+
+    def test_a_running_job_survives_garbage_collection(self, client, engine, monkeypatch):
+        started = threading.Event()
+        job = []
+
+        async def fake_export(send, settings):
+            job.append(weakref.ref(asyncio.current_task()))
+            started.set()
+            await asyncio.get_running_loop().create_future()  # only the task refers to this
+
+        monkeypatch.setattr(engine, "run_export", fake_export)
+        with client.websocket_connect("/ws/editor") as ws:
+            ws.send_json({"action": "export"})
+            assert started.wait(5)
+            ask(ws, "get_mask", frame_idx=0)
+
+            gc.collect()
+
+            assert job[0]() is not None, "the event loop only holds a weak reference to tasks"
