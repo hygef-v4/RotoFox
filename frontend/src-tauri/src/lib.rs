@@ -475,14 +475,14 @@ fn emit_install_progress(app: &AppHandle, progress: u8, stage: &str, detail: &st
     );
 }
 
-fn run_command_with_progress(
+/// Run `cmd`, handing each non-empty stderr line to `on_line`; a failure reports the last ones.
+fn run_command_reading_stderr(
     mut cmd: Command,
-    app: &AppHandle,
-    start_pct: u8,
-    end_pct: u8,
     stage: &str,
+    mut on_line: impl FnMut(&str),
 ) -> Result<(), String> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Only stderr is read. A piped stdout nobody drains fills up and blocks the child forever.
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -490,49 +490,52 @@ fn run_command_with_progress(
         .spawn()
         .map_err(|e| format!("Failed to start {stage}: {e}"))?;
 
-    let stderr = child.stderr.take();
-    let app_clone = app.clone();
-    let stage_owned = stage.to_string();
-
-    let reader_handle = std::thread::spawn(move || {
-        let mut last_lines: Vec<String> = Vec::new();
-        if let Some(err_stream) = stderr {
-            let reader = BufReader::new(err_stream);
-            let mut step_count: u32 = 0;
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim().to_string();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                step_count = step_count.saturating_add(1);
-                let span = (end_pct.saturating_sub(start_pct)) as u32;
-                let bumped = start_pct
-                    + ((step_count.min(40) * span) / 40).min(span.saturating_sub(1)) as u8;
-                emit_install_progress(&app_clone, bumped, &stage_owned, &trimmed);
-                if last_lines.len() >= 10 {
-                    last_lines.remove(0);
-                }
-                last_lines.push(trimmed);
+    let mut last_lines: Vec<String> = Vec::new();
+    if let Some(err_stream) = child.stderr.take() {
+        for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
+            let trimmed = line.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
             }
+            on_line(&trimmed);
+            if last_lines.len() >= 10 {
+                last_lines.remove(0);
+            }
+            last_lines.push(trimmed);
         }
-        last_lines
-    });
+    }
 
     let status = child
         .wait()
         .map_err(|e| format!("Error waiting for {stage}: {e}"))?;
-    let tail = reader_handle.join().unwrap_or_default();
 
     if !status.success() {
-        let summary = if tail.is_empty() {
+        let summary = if last_lines.is_empty() {
             format!("Process exited with status {status}")
         } else {
-            tail.join(" | ")
+            last_lines.join(" | ")
         };
         return Err(format!("{stage} failed: {summary}"));
     }
 
     Ok(())
+}
+
+fn run_command_with_progress(
+    cmd: Command,
+    app: &AppHandle,
+    start_pct: u8,
+    end_pct: u8,
+    stage: &str,
+) -> Result<(), String> {
+    let span = (end_pct.saturating_sub(start_pct)) as u32;
+    let mut step_count: u32 = 0;
+    run_command_reading_stderr(cmd, stage, |line| {
+        step_count = step_count.saturating_add(1);
+        let bumped =
+            start_pct + ((step_count.min(40) * span) / 40).min(span.saturating_sub(1)) as u8;
+        emit_install_progress(app, bumped, stage, line);
+    })
 }
 
 #[tauri::command]
@@ -946,3 +949,26 @@ pub fn run() {
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_child_that_floods_stdout_still_finishes() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new("cmd.exe");
+            // About 170 KB, far beyond any pipe buffer.
+            cmd.args([
+                "/C",
+                "for /L %i in (1,1,4000) do @echo 0123456789012345678901234567890123456789",
+            ]);
+            let _ = done.send(run_command_reading_stderr(cmd, "flood", |_| {}));
+        });
+
+        assert_eq!(finished.recv_timeout(Duration::from_secs(60)), Ok(Ok(())));
+    }
+}
+
