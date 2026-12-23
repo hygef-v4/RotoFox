@@ -361,8 +361,14 @@ class AIEngine:
                 clear_old_points=True,
             )
 
-        overlay, _, _ = self._render_masks(out_obj_ids, out_mask_logits)
-        return overlay
+        # Save the click itself, so it outlives the client's cache and is exported
+        # without tracking. Only the clicked object is taken from the prediction:
+        # SAM 2 reports the others as empty on frames it has not tracked.
+        index = [int(o) for o in out_obj_ids].index(obj_id)
+        overlay, combined, per_object = self._render_masks(
+            [obj_id], out_mask_logits[index : index + 1]
+        )
+        return self._persist_masks(frame_idx, overlay, combined, per_object)
 
     def remove_object(self, obj_id: int, frame_idx: int | None = None) -> tuple[str | None, list[int]]:
         """Remove a mask layer and return the refreshed overlay for a frame.
@@ -439,26 +445,51 @@ class AIEngine:
         binary = (out_mask_logits > 0.0).detach().cpu().numpy()
         binary = binary.reshape(len(out_obj_ids), *binary.shape[-2:])
 
-        height, width = binary.shape[-2:]
+        per_object = {
+            int(obj_id): binary[index].astype(np.uint8) * 255
+            for index, obj_id in enumerate(out_obj_ids)
+        }
+        overlay_b64, combined = self._compose(per_object)
+        return overlay_b64, combined, per_object
+
+    @staticmethod
+    def _compose(layers: dict[int, np.ndarray]) -> tuple[str, np.ndarray]:
+        """Colourise per-object mattes into one overlay and union them into one matte."""
+        height, width = next(iter(layers.values())).shape
         rgba = np.zeros((height, width, 4), dtype=np.uint8)
         combined = np.zeros((height, width), dtype=np.uint8)
-        per_object: dict[int, np.ndarray] = {}
 
-        for index, obj_id in enumerate(out_obj_ids):
-            mask = binary[index]
-            colour = PALETTE.get(((int(obj_id) - 1) % 7) + 1, [255, 255, 255, 150])
-            rgba[mask] = colour
-
-            alpha = np.zeros((height, width), dtype=np.uint8)
-            alpha[mask] = 255
-            per_object[int(obj_id)] = alpha
+        for obj_id, alpha in layers.items():
+            mask = alpha > 127
+            rgba[mask] = PALETTE.get(((obj_id - 1) % 7) + 1, [255, 255, 255, 150])
             combined[mask] = 255
 
         buffer = io.BytesIO()
         Image.fromarray(rgba, "RGBA").save(buffer, format="PNG", optimize=False)
-        overlay_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        return base64.b64encode(buffer.getvalue()).decode("utf-8"), combined
 
-        return overlay_b64, combined, per_object
+    def _object_dirs(self) -> dict[int, Path]:
+        """Map object id to the directory holding its saved mattes."""
+        if not self.video_id:
+            return {}
+        alpha_dir = CacheManager.get_alpha_dir(self.video_id)
+        return {
+            int(p.name[3:]): p
+            for p in alpha_dir.glob("obj*")
+            if p.is_dir() and p.name[3:].isdigit()
+        }
+
+    def _read_object_mattes(self, frame_idx: int, exclude: Any = ()) -> dict[int, np.ndarray]:
+        """Return the saved matte of every object on a frame, apart from ``exclude``."""
+        mattes: dict[int, np.ndarray] = {}
+        for obj_id, obj_dir in self._object_dirs().items():
+            path = obj_dir / f"{frame_idx:05d}.png"
+            if obj_id in exclude or not path.exists():
+                continue
+            matte = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+            if matte is not None:
+                mattes[obj_id] = matte
+        return mattes
 
     def _persist_masks(
         self,
@@ -466,10 +497,21 @@ class AIEngine:
         overlay_b64: str | None,
         combined: np.ndarray | None,
         per_object: dict[int, np.ndarray],
-    ) -> None:
-        """Write the overlay and mattes for one frame to the session cache."""
+    ) -> str | None:
+        """Write the overlay and mattes for one frame to the session cache.
+
+        Objects saved earlier but absent from ``per_object`` stay in the frame;
+        SAM 2 forgets them after a restart or once their prompts are cleared.
+
+        Returns:
+            The overlay of everything now saved for the frame.
+        """
         if not self.video_id or overlay_b64 is None or combined is None:
-            return
+            return overlay_b64
+
+        others = self._read_object_mattes(frame_idx, exclude=per_object)
+        if others:
+            overlay_b64, combined = self._compose(dict(sorted({**others, **per_object}.items())))
 
         mask_dir = CacheManager.get_mask_dir(self.video_id)
         alpha_dir = CacheManager.get_alpha_dir(self.video_id)
@@ -483,6 +525,8 @@ class AIEngine:
             obj_dir = alpha_dir / f"obj{obj_id}"
             obj_dir.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(str(obj_dir / f"{frame_idx:05d}.png"), alpha)
+
+        return overlay_b64
 
     def _delete_object_alpha(self, obj_id: int) -> None:
         """Delete the per-object matte directory for a removed layer."""
@@ -572,7 +616,7 @@ class AIEngine:
                             publish(("cancelled", frame_idx))
                             return
                         overlay, combined, per_object = self._render_masks(obj_ids, mask_logits)
-                        self._persist_masks(frame_idx, overlay, combined, per_object)
+                        overlay = self._persist_masks(frame_idx, overlay, combined, per_object)
                         publish(("frame", frame_idx, [int(o) for o in obj_ids], overlay))
                 publish(("completed", None))
             except BaseException as exc:  # noqa: BLE001 - forwarded to the client

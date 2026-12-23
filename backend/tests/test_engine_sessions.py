@@ -188,6 +188,51 @@ def saved_objects(frame_idx) -> tuple[set[int] | None, set[int] | None]:
     return matte, overlay
 
 
+# ── Clicks are saved ──────────────────────────────────────────────────────
+
+
+class TestClickPersistence:
+    def test_a_click_is_saved_without_tracking(self, engine):
+        click(engine, 0, 1)
+        preview = click(engine, 0, 2)
+
+        assert overlay_objects(preview) == {1, 2}
+        assert saved_objects(0) == ({1, 2}, {1, 2})
+        for obj_id in (1, 2):
+            path = CacheManager.get_alpha_dir(VIDEO) / f"obj{obj_id}" / "00000.png"
+            assert objects_in(cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)) == {obj_id}
+        assert saved_objects(1) == (None, None)
+
+    def test_a_click_merges_with_objects_already_on_disk(self, engine, monkeypatch):
+        click(engine, 0, 1)
+        track(engine)
+        restarted = new_engine(monkeypatch)
+        restarted.load_video(VIDEO)
+
+        click(restarted, 5, 2)
+
+        assert saved_objects(5) == ({1, 2}, {1, 2})
+
+
+# ── Prompts and mattes across model rebuilds ──────────────────────────────
+
+
+class TestRebuild:
+
+    def test_tracking_keeps_mattes_of_objects_sam2_does_not_know(self, engine, monkeypatch):
+        click(engine, 0, 1)
+        track(engine)
+        restarted = new_engine(monkeypatch)
+        restarted.load_video(VIDEO)
+        preview = click(restarted, 5, 2)
+        assert overlay_objects(preview) == {1, 2}
+
+        sent = track(restarted)
+
+        assert saved_objects(5) == ({1, 2}, {1, 2})
+        assert overlay_objects(sent[5]["mask_base64"]) == {1, 2}
+
+
 # ── Propagation job lifecycle ─────────────────────────────────────────────
 
 
