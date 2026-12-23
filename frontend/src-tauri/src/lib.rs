@@ -952,6 +952,9 @@ async fn install_ai_runtime(app: AppHandle, install_dir: String) -> Result<Runti
                 "einops",
                 "scipy",
                 "timm",
+                // MatAnyone 2 imports both at module level.
+                "imageio",
+                "huggingface_hub",
                 "pyyaml",
             ])
             .env("UV_PYTHON_INSTALL_DIR", &python_install_dir);
