@@ -5,6 +5,13 @@ import { dropObject, promptsAt, pushPrompts, stepPrompts } from './promptHistory
 
 const DOT_RADIUS = 6;
 
+/** Extracted frames per second of video time. */
+function frameRate(duration, totalFrames, sourceFps, frameStride) {
+  // The upload reply's source timing is exact; the duration estimate is the fallback.
+  if (sourceFps > 0) return sourceFps / frameStride;
+  return totalFrames > 0 && duration ? totalFrames / duration : 30;
+}
+
 /**
  * Interactive canvas: video frame, AI mask overlay, click points and box drags.
  *
@@ -27,6 +34,8 @@ const VideoCanvas = ({
   currentFrame,
   videoOffsetFrame = 0,
   totalFrames,
+  sourceFps = 0,
+  frameStride = 1,
   onVideoMetadataLoaded,
   onFrameChange,
   onPlayToggle,
@@ -295,12 +304,12 @@ const VideoCanvas = ({
   useEffect(() => {
     const video = videoRef.current;
     if (!video || isPlaying || !video.duration) return;
-    const effectiveFps = totalFrames > 0 ? totalFrames / video.duration : 30;
-    // Mid-frame: a boundary can round to the previous picture.
-    // shortcut: clips above 30 fps are decimated, so this is not the middle of the
-    // extracted source frame; needs the source stride from the upload reply.
-    video.currentTime = (currentFrame + videoOffsetFrame + 0.5) / effectiveFps;
-  }, [currentFrame, videoOffsetFrame, isPlaying, totalFrames]);
+    const effectiveFps = frameRate(video.duration, totalFrames, sourceFps, frameStride);
+    // Mid-frame, since a boundary can round to the previous picture. With source
+    // timing that is the middle of the one source frame that was extracted.
+    const middle = sourceFps > 0 ? 0.5 / frameStride : 0.5;
+    video.currentTime = (currentFrame + videoOffsetFrame + middle) / effectiveFps;
+  }, [currentFrame, videoOffsetFrame, isPlaying, totalFrames, sourceFps, frameStride]);
 
   useEffect(() => {
     if (!isPlaying) return undefined;
@@ -311,11 +320,11 @@ const VideoCanvas = ({
       const video = videoRef.current;
       if (!video) return;
 
-      const effectiveFps = (totalFrames > 0 && video.duration) ? totalFrames / video.duration : 30;
+      const effectiveFps = frameRate(video.duration, totalFrames, sourceFps, frameStride);
       const frame = Math.floor(video.currentTime * effectiveFps) - videoOffsetFrame;
       const lastValidFrame = Math.max(0, totalFrames - 1);
 
-      if (frame > lastValidFrame) {
+      if (frame > lastValidFrame || video.ended) {
         onPlayToggle(false);
         onFrameChange(0);
         onRequestMaskRef.current?.(videoOffsetFrame);
@@ -332,7 +341,7 @@ const VideoCanvas = ({
     animId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(animId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, totalFrames, videoOffsetFrame, onFrameChange, onPlayToggle]);
+  }, [isPlaying, totalFrames, videoOffsetFrame, sourceFps, frameStride, onFrameChange, onPlayToggle]);
 
   useEffect(() => {
     isDraggingRef.current = false;

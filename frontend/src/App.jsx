@@ -43,6 +43,7 @@ function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
   const [totalFrames, setTotalFrames] = useState(0);
+  const [sourceTiming, setSourceTiming] = useState(null);
   const [viewMode, setViewMode] = useState('overlay');
   const [isBackendReady, setIsBackendReady] = useState(false);
 
@@ -200,6 +201,7 @@ function App() {
     setIsPlaying(false);
     setCurrentFrame(0);
     setIsBackendReady(false);
+    setSourceTiming(null);
     setObjects([{ id: 1, color: OBJECT_COLORS[0], name: 'Object 1' }]);
     setActiveObjectId(1);
     setClearSignal((value) => value + 1);
@@ -209,6 +211,9 @@ function App() {
     if (objectUrlRef.current !== url) return;  // a newer import owns the screen
     if (result) {
       setTotalFrames(result.frames_count);
+      if (result.source_fps > 0 && result.frame_stride >= 1) {
+        setSourceTiming({ sourceFps: result.source_fps, frameStride: result.frame_stride });
+      }
       setIsBackendReady(true);
       return;
     }
@@ -379,6 +384,7 @@ function App() {
               isPlaying={isPlaying}
               currentFrame={currentFrame}
               totalFrames={totalFrames}
+              {...sourceTiming}
               onVideoMetadataLoaded={() => {}}
               onFrameChange={setCurrentFrame}
               onPlayToggle={setIsPlaying}
