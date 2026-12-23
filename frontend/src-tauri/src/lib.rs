@@ -201,8 +201,14 @@ fn detect_hardware() -> (bool, String, Option<f64>) {
     (false, "CPU".to_string(), None)
 }
 
-/// Locate the bundled pure-Python backend source tree (`resources/backend`).
-fn locate_bundled_backend_source(app: &AppHandle) -> Option<PathBuf> {
+fn first_backend_source(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("main.py").is_file() && dir.join("app").is_dir())
+}
+
+/// Backend sources staged into this build (`resources/backend`).
+fn locate_packaged_backend_source(app: &AppHandle) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
     if let Ok(res_dir) = app.path().resource_dir() {
@@ -217,13 +223,18 @@ fn locate_bundled_backend_source(app: &AppHandle) -> Option<PathBuf> {
         }
     }
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("resources").join("backend"));
-    candidates.push(manifest_dir.join("..").join("..").join("backend"));
+    first_backend_source(candidates)
+}
 
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("main.py").is_file() && dir.join("app").is_dir())
+/// Locate the bundled pure-Python backend source tree, or the developer checkout.
+fn locate_bundled_backend_source(app: &AppHandle) -> Option<PathBuf> {
+    locate_packaged_backend_source(app).or_else(|| {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        first_backend_source(vec![
+            manifest_dir.join("resources").join("backend"),
+            manifest_dir.join("..").join("..").join("backend"),
+        ])
+    })
 }
 
 fn is_venv_installed(install_dir: &Path) -> bool {
@@ -393,16 +404,25 @@ fn spawn_backend_process(launch: RuntimeLaunch, info: &BackendInfo) -> std::io::
 
 fn ensure_backend_running(app: &AppHandle, install_dir: &Path) -> bool {
     let proc_state = app.state::<BackendProcess>();
-    {
-        let mut guard = match proc_state.0.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if let Some(child) = guard.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                return true;
-            }
-            *guard = None;
+    // Held until the child is stored, so two callers cannot swap sources or spawn at once.
+    let mut guard = match proc_state.0.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(child) = guard.as_mut() {
+        if matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        *guard = None;
+    }
+
+    // An app upgrade replaces the bundled sources, not the copy the venv runs.
+    if let Some(src) = locate_packaged_backend_source(app) {
+        match update_deployed_backend(&src, install_dir) {
+            Ok(true) => println!("RotoFox backend updated from {}", src.display()),
+            Ok(false) => {}
+            // The previous copy is still in place, so launch that one.
+            Err(err) => eprintln!("Could not update the RotoFox backend: {err}"),
         }
     }
 
@@ -418,10 +438,6 @@ fn ensure_backend_running(app: &AppHandle, install_dir: &Path) -> bool {
                 child.id(),
                 info.port
             );
-            let mut guard = match proc_state.0.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
             *guard = Some(child);
             true
         }
@@ -444,6 +460,11 @@ fn shutdown_backend(state: &BackendProcess) {
     }
 }
 
+/// Entries that are never deployed: Python's caches and version control.
+fn is_generated(name: &str) -> bool {
+    name == "__pycache__" || name == ".git" || name.ends_with(".pyc")
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -451,7 +472,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let file_type = entry.file_type()?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str == "__pycache__" || name_str == ".git" || name_str.ends_with(".pyc") {
+        if is_generated(&name_str) {
             continue;
         }
         let dest_path = dst.join(&name);
@@ -462,6 +483,99 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Relative paths of the files under `root`, skipping what `copy_dir_recursive` skips.
+fn source_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(root.join(&dir))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if is_generated(&name.to_string_lossy()) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                pending.push(dir.join(name));
+            } else {
+                files.push(dir.join(name));
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// True when both trees hold the same files with the same bytes. The sources are under 1 MB.
+fn same_sources(bundled: &Path, deployed: &Path) -> std::io::Result<bool> {
+    let files = source_files(bundled)?;
+    if source_files(deployed)? != files {
+        return Ok(false);
+    }
+    for file in files {
+        if fs::read(bundled.join(&file))? != fs::read(deployed.join(&file))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Copy the backend sources to `<runtime_dir>/backend` through a sibling folder, so an
+/// interrupted copy never leaves a half-written backend.
+fn deploy_backend_sources(src: &Path, runtime_dir: &Path) -> std::io::Result<()> {
+    let dest = runtime_dir.join("backend");
+    let staging = runtime_dir.join("backend.new");
+    let previous = runtime_dir.join("backend.old");
+
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    copy_dir_recursive(src, &staging)?;
+
+    // A developer checkout keeps sam2 / matanyone2 nested instead of flattened.
+    let nested = [
+        ("sam2", src.join("sam2_src").join("sam2")),
+        (
+            "matanyone2",
+            src.join("third_party")
+                .join("MatAnyone2")
+                .join("matanyone2"),
+        ),
+    ];
+    for (name, package) in nested {
+        if package.is_dir() && !staging.join(name).is_dir() {
+            copy_dir_recursive(&package, &staging.join(name))?;
+        }
+    }
+
+    if previous.exists() {
+        fs::remove_dir_all(&previous)?;
+    }
+    if dest.exists() {
+        fs::rename(&dest, &previous)?;
+    }
+    if let Err(err) = fs::rename(&staging, &dest) {
+        let _ = fs::rename(&previous, &dest);
+        return Err(err);
+    }
+    let _ = fs::remove_dir_all(&previous);
+    Ok(())
+}
+
+/// Redeploy an installed runtime's backend when the bundled sources differ. Python packages
+/// are left alone. Returns whether anything was replaced.
+fn update_deployed_backend(src: &Path, install_dir: &Path) -> std::io::Result<bool> {
+    let runtime_dir = install_dir.join("runtime");
+    if !runtime_dir.join("venv").join(READY_MARKER).is_file() {
+        return Ok(false);
+    }
+    // An unreadable or missing deployed copy counts as different.
+    if same_sources(src, &runtime_dir.join("backend")).unwrap_or(false) {
+        return Ok(false);
+    }
+    deploy_backend_sources(src, &runtime_dir)?;
+    Ok(true)
 }
 
 fn emit_install_progress(app: &AppHandle, progress: u8, stage: &str, detail: &str) {
@@ -619,7 +733,6 @@ async fn install_ai_runtime(app: AppHandle, install_dir: String) -> Result<Runti
         let uv_dir = runtime_dir.join("uv");
         let python_install_dir = runtime_dir.join("python");
         let venv_dir = runtime_dir.join("venv");
-        let backend_dest = runtime_dir.join("backend");
 
         fs::create_dir_all(&uv_dir)
             .map_err(|e| format!("Failed to create runtime folder: {e}"))?;
@@ -853,26 +966,8 @@ async fn install_ai_runtime(app: AppHandle, install_dir: String) -> Result<Runti
         let src_backend = locate_bundled_backend_source(&app_clone)
             .ok_or_else(|| "Bundled backend resources not found in installation.".to_string())?;
 
-        if backend_dest.exists() {
-            let _ = fs::remove_dir_all(&backend_dest);
-        }
-        copy_dir_recursive(&src_backend, &backend_dest)
+        deploy_backend_sources(&src_backend, &runtime_dir)
             .map_err(|e| format!("Failed to copy backend sources: {e}"))?;
-
-        // If developer workspace has sam2_src / third_party not yet flattened, copy them too
-        let sam2_nested = src_backend.join("sam2_src").join("sam2");
-        if sam2_nested.is_dir() && !backend_dest.join("sam2").is_dir() {
-            copy_dir_recursive(&sam2_nested, &backend_dest.join("sam2"))
-                .map_err(|e| format!("Failed to copy sam2 package: {e}"))?;
-        }
-        let mat_nested = src_backend
-            .join("third_party")
-            .join("MatAnyone2")
-            .join("matanyone2");
-        if mat_nested.is_dir() && !backend_dest.join("matanyone2").is_dir() {
-            copy_dir_recursive(&mat_nested, &backend_dest.join("matanyone2"))
-                .map_err(|e| format!("Failed to copy matanyone2 package: {e}"))?;
-        }
 
         let marker = venv_dir.join(READY_MARKER);
         fs::write(&marker, b"ready").map_err(|e| format!("Could not write ready marker: {e}"))?;
@@ -954,6 +1049,98 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    /// A fresh scratch folder holding an installed runtime and newer bundled sources.
+    fn upgrade_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("rotofox-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (bundled, install) = (root.join("bundled"), root.join("install"));
+        write(&bundled.join("main.py"), "v2");
+        write(&bundled.join("app").join("added.py"), "v2");
+        write(
+            &install.join("runtime").join("venv").join(READY_MARKER),
+            "ready",
+        );
+        write(
+            &install.join("runtime").join("backend").join("main.py"),
+            "v1",
+        );
+        write(
+            &install
+                .join("runtime")
+                .join("backend")
+                .join("app")
+                .join("removed.py"),
+            "v1",
+        );
+        (root, bundled, install)
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_replaces_the_deployed_sources_once() {
+        let (root, bundled, install) = upgrade_fixture("upgrade");
+        let runtime = install.join("runtime");
+        write(
+            &runtime.join("backend.new").join("junk.py"),
+            "left by a killed copy",
+        );
+
+        assert!(update_deployed_backend(&bundled, &install).unwrap());
+
+        let backend = runtime.join("backend");
+        assert_eq!(fs::read_to_string(backend.join("main.py")).unwrap(), "v2");
+        assert_eq!(
+            source_files(&backend).unwrap(),
+            source_files(&bundled).unwrap()
+        );
+        assert!(!runtime.join("backend.new").exists() && !runtime.join("backend.old").exists());
+        assert!(runtime.join("venv").join(READY_MARKER).is_file());
+
+        // Python's own caches must not look like a change on the next launch.
+        write(
+            &backend.join("app").join("__pycache__").join("added.pyc"),
+            "cache",
+        );
+        assert!(!update_deployed_backend(&bundled, &install).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_failed_copy_keeps_the_working_backend() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (root, bundled, install) = upgrade_fixture("failed-copy");
+        // Sharing nothing makes every read and copy of this file fail.
+        let _locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(bundled.join("app").join("added.py"))
+            .unwrap();
+
+        assert!(update_deployed_backend(&bundled, &install).is_err());
+
+        let backend = install.join("runtime").join("backend");
+        assert_eq!(fs::read_to_string(backend.join("main.py")).unwrap(), "v1");
+        assert!(backend.join("app").join("removed.py").is_file());
+        drop(_locked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_without_an_installed_runtime_is_left_alone() {
+        let (root, bundled, _) = upgrade_fixture("not-installed");
+        let empty = root.join("empty");
+
+        assert!(!update_deployed_backend(&bundled, &empty).unwrap());
+        assert!(!empty.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     #[cfg(target_os = "windows")]
     fn a_child_that_floods_stdout_still_finishes() {
@@ -971,4 +1158,3 @@ mod tests {
         assert_eq!(finished.recv_timeout(Duration::from_secs(60)), Ok(Ok(())));
     }
 }
-
