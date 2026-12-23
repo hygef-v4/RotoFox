@@ -25,6 +25,7 @@ def isolated_models(tmp_path, monkeypatch):
     monkeypatch.setattr(ModelManager, "_custom_checkpoints_dir", None)
     monkeypatch.setattr(ModelManager, "_config_loaded", False)
     monkeypatch.setattr(ModelManager, "_active_download", None, raising=False)
+    monkeypatch.delenv("ROTOFOX_APP_DIR", raising=False)
     for model_id in ("tiny", "small"):
         monkeypatch.setitem(MODELS, model_id, {**MODELS[model_id], "min_bytes": 10})
     return data / "checkpoints"
@@ -126,3 +127,37 @@ class TestConcurrentDownloads:
         download()
 
         assert ModelManager.is_downloaded("tiny")
+
+
+class TestBundledCheckpoints:
+    """Portable and offline builds ship weights next to the executable."""
+
+    @pytest.fixture
+    def bundled(self, tmp_path, monkeypatch):
+        folder = tmp_path / "app" / "checkpoints"
+        folder.mkdir(parents=True)
+        (folder / NAME).write_bytes(b"x" * 100)
+        monkeypatch.setenv("ROTOFOX_APP_DIR", str(folder.parent))
+        return folder
+
+    def test_is_found_without_moving_the_download_folder(self, bundled, isolated_models):
+        assert ModelManager.is_downloaded("tiny")
+        assert ModelManager.checkpoint_path("tiny") == bundled / NAME
+        assert ModelManager.get_checkpoints_dir() == isolated_models
+
+    def test_is_found_when_the_user_chose_another_folder(self, bundled, tmp_path):
+        ModelManager.save_config(str(tmp_path / "mine"))
+
+        assert ModelManager.checkpoint_path("tiny") == bundled / NAME
+        assert ModelManager.get_checkpoints_dir() == tmp_path / "mine"
+
+    def test_the_users_own_copy_wins(self, bundled, isolated_models):
+        (isolated_models / NAME).write_bytes(b"y" * 100)
+
+        assert ModelManager.checkpoint_path("tiny") == isolated_models / NAME
+
+    def test_is_listed_as_installed(self, bundled):
+        tiny = next(m for m in ModelManager.get_system_info()["models"] if m["id"] == "tiny")
+
+        assert tiny["downloaded"] is True
+        assert tiny["partial"] is False

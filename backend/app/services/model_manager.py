@@ -26,7 +26,7 @@ from typing import Any
 import torch
 from fastapi.concurrency import run_in_threadpool
 
-from app.core.paths import config_file, default_checkpoints_dir
+from app.core.paths import bundled_checkpoints_dir, config_file, default_checkpoints_dir
 
 logger = logging.getLogger(__name__)
 
@@ -181,8 +181,26 @@ class ModelManager:
 
     @classmethod
     def checkpoint_path(cls, model_id: str) -> Path:
-        """Return the on-disk path where a model's weights live."""
-        return cls.get_checkpoints_dir() / MODELS[model_id]["checkpoint"]
+        """Return the on-disk path where a model's weights live.
+
+        A complete copy shipped with the application is used when the
+        checkpoints folder has none. Downloads always go to that folder.
+        """
+        info = MODELS[model_id]
+        path = cls.get_checkpoints_dir() / info["checkpoint"]
+        bundled = bundled_checkpoints_dir()
+        if bundled and not cls._is_complete(path, info):
+            shipped = bundled / info["checkpoint"]
+            if cls._is_complete(shipped, info):
+                return shipped
+        return path
+
+    @staticmethod
+    def _is_complete(path: Path, info: dict[str, Any]) -> bool:
+        try:
+            return path.is_file() and path.stat().st_size >= info["min_bytes"]
+        except OSError:
+            return False
 
     @classmethod
     def is_downloaded(cls, model_id: str) -> bool:
@@ -194,11 +212,7 @@ class ModelManager:
         info = MODELS.get(model_id)
         if info is None:
             return False
-        path = cls.get_checkpoints_dir() / info["checkpoint"]
-        try:
-            return path.is_file() and path.stat().st_size >= info["min_bytes"]
-        except OSError:
-            return False
+        return cls._is_complete(cls.checkpoint_path(model_id), info)
 
     @classmethod
     def get_system_info(cls) -> dict[str, Any]:
@@ -240,7 +254,7 @@ class ModelManager:
 
         model_list: list[dict[str, Any]] = []
         for model_id, info in MODELS.items():
-            path = checkpoints_dir / info["checkpoint"]
+            path = cls.checkpoint_path(model_id)
             downloaded = cls.is_downloaded(model_id)
             size_mb = 0.0
             partial = False
