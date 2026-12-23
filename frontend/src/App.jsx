@@ -166,17 +166,17 @@ function App() {
 
   // ── Tracking feedback ───────────────────────────────────────────────────
   useEffect(() => {
-    if (engine.isTracking) setCurrentFrame(engine.progressData.currentFrame);
+    // The last frame can land in the same render that ends the run: follow once more.
+    if (engine.isTracking || wasTracking.current) setCurrentFrame(engine.progressData.currentFrame);
+    wasTracking.current = engine.isTracking;
   }, [engine.progressData.currentFrame, engine.isTracking]);
 
   useEffect(() => {
-    if (wasTracking.current && !engine.isTracking && engine.trackedFrames.length > 0) {
-      setShowTrackingToast(true);
-      if (trackingToastTimer.current) clearTimeout(trackingToastTimer.current);
-      trackingToastTimer.current = setTimeout(() => setShowTrackingToast(false), 3500);
-    }
-    wasTracking.current = engine.isTracking;
-  }, [engine.isTracking, engine.trackedFrames.length]);
+    if (!engine.completedRuns) return;
+    setShowTrackingToast(true);
+    if (trackingToastTimer.current) clearTimeout(trackingToastTimer.current);
+    trackingToastTimer.current = setTimeout(() => setShowTrackingToast(false), 3500);
+  }, [engine.completedRuns]);
 
   // Release the previous blob when the component unmounts. Each import created
   // an object URL that pinned the whole video file in memory for the lifetime
@@ -188,6 +188,11 @@ function App() {
 
   // ── Actions ─────────────────────────────────────────────────────────────
   const handleVideoImport = useCallback(async (url, file) => {
+    if (engine.isTracking || engine.engineBusy) {
+      URL.revokeObjectURL(url);
+      engine.reportError('Stop tracking or wait for the export to finish before importing.');
+      return;
+    }
     if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
     objectUrlRef.current = url;
 
@@ -201,10 +206,19 @@ function App() {
     engine.clearMaskCache();
 
     const result = await engine.uploadVideo(file);
+    if (objectUrlRef.current !== url) return;  // a newer import owns the screen
     if (result) {
       setTotalFrames(result.frames_count);
       setIsBackendReady(true);
+      return;
     }
+    // No backend session for this clip, so go back to the import screen.
+    URL.revokeObjectURL(url);
+    objectUrlRef.current = null;
+    setVideoUrl(null);
+    setIsPlaying(false);
+    setCurrentFrame(0);
+    setTotalFrames(0);
   }, [engine]);
 
   const handleSeek = useCallback((frame) => {
@@ -223,6 +237,11 @@ function App() {
   }, [engine, currentFrame, activeObjectId, isBackendReady]);
 
   const handleClearClicks = useCallback(() => {
+    // The backend refuses this while a job runs; do not wipe the screen first.
+    if (engine.isTracking || engine.engineBusy) {
+      engine.reportError('Wait for the current job to finish before resetting.');
+      return;
+    }
     setClearSignal((value) => value + 1);
     engine.clearMaskCache();
     engine.clearBackendState(currentFrame);
@@ -243,15 +262,17 @@ function App() {
 
   const handleDeleteObject = useCallback((event, id) => {
     event.stopPropagation();
-    setObjects((prev) => {
-      if (prev.length <= 1) return prev;
-      const remaining = prev.filter((o) => o.id !== id);
-      setActiveObjectId((active) => (active === id ? remaining[0].id : active));
-      return remaining;
-    });
+    if (objects.length <= 1) return;
+    if (engine.isTracking || engine.engineBusy) {
+      engine.reportError('Wait for the current job to finish before removing an object.');
+      return;
+    }
+    const remaining = objects.filter((o) => o.id !== id);
+    setObjects(remaining);
+    setActiveObjectId((active) => (active === id ? remaining[0].id : active));
     engine.removeObject(id, currentFrame);
     setDeleteObjectSignal({ id, at: performance.now() });
-  }, [engine, currentFrame]);
+  }, [engine, currentFrame, objects]);
 
   // ── Keyboard ────────────────────────────────────────────────────────────
   useKeyboardShortcuts({
