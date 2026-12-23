@@ -392,6 +392,39 @@ class AIEngine:
         )
         return self._persist_masks(frame_idx, overlay, combined, per_object)
 
+    def clear_frame_prompts(self, frame_idx: int, obj_id: int) -> str | None:
+        """Drop one object's clicks on one frame, and its matte there.
+
+        Returns:
+            The overlay of what the frame still holds, or None.
+
+        Raises:
+            RuntimeError: If no video is loaded.
+        """
+        if not self.video_id:
+            raise RuntimeError("No video is loaded into the AI engine.")
+
+        # With no click to undo, a tracked matte on this frame is left alone.
+        if self.prompts.pop((frame_idx, obj_id), None) is None:
+            return self._saved_overlay(frame_idx)
+
+        has_prompts = any(key[1] == obj_id for key in self.prompts)
+        state = self.inference_state
+        if state and self.predictor is not None and obj_id in state["obj_ids"]:
+            self.predictor.clear_all_prompts_in_frame(state, frame_idx, obj_id, need_output=False)
+            # SAM 2 refuses to track while it holds an object with no prompt at all.
+            if not has_prompts:
+                self.predictor.remove_object(state, obj_id, need_output=False)
+        if not has_prompts:
+            self.tracked_objects.discard(obj_id)
+
+        obj_dir = self._object_dirs().get(obj_id)
+        if obj_dir:
+            (obj_dir / f"{frame_idx:05d}.png").unlink(missing_ok=True)
+        self._rewrite_frame(frame_idx)
+        self._discard_refined()
+        return self._saved_overlay(frame_idx)
+
     def remove_object(self, obj_id: int, frame_idx: int | None = None) -> tuple[str | None, list[int]]:
         """Remove a mask layer from every frame and return one frame's overlay.
 

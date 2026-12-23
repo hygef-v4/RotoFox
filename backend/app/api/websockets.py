@@ -252,20 +252,27 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     continue
 
                 try:
-                    mask_b64 = await asyncio.to_thread(
-                        ai_engine.add_point_or_box,
-                        frame_idx=int(data.get("frame_idx", 0)),
-                        obj_id=int(data.get("obj_id", 1)),
-                        points=data.get("points") or [],
-                        labels=data.get("labels") or [],
-                        box=data.get("box"),
-                    )
-                    await send({
-                        "status": "received",
-                        "frame": int(data.get("frame_idx", 0)),
-                        "obj_id": int(data.get("obj_id", 1)),
-                        "mask_base64": mask_b64,
-                    })
+                    frame_idx = int(data.get("frame_idx", 0))
+                    obj_id = int(data.get("obj_id", 1))
+                    points = data.get("points") or []
+                    box = data.get("box")
+                    reply = {"status": "received", "frame": frame_idx, "obj_id": obj_id}
+                    if not points and not box:
+                        # The user undid their last prompt for this object here.
+                        reply["mask_base64"] = await asyncio.to_thread(
+                            ai_engine.clear_frame_prompts, frame_idx, obj_id
+                        )
+                        reply["prompts_cleared"] = True
+                    else:
+                        reply["mask_base64"] = await asyncio.to_thread(
+                            ai_engine.add_point_or_box,
+                            frame_idx=frame_idx,
+                            obj_id=obj_id,
+                            points=points,
+                            labels=data.get("labels") or [],
+                            box=box,
+                        )
+                    await send(reply)
                 except (RuntimeError, ValueError) as exc:
                     logger.error("click failed: %s", exc)
                     await send({"status": "error", "message": str(exc)})

@@ -385,7 +385,50 @@ def open_session(ws, video_id=VIDEO) -> dict:
 
 
 class TestHandler:
+    def test_a_click_without_points_clears_that_objects_prompts(self, client):
+        with client.websocket_connect("/ws/editor") as ws:
+            open_session(ws)
+            ws_click(ws, 0, 1)
+            ws_click(ws, 0, 2)
 
+            reply = ws_click(ws, 0, 2, points=())
+
+            assert reply["status"] == "received", reply
+            assert reply["prompts_cleared"] is True
+            assert overlay_objects(reply["mask_base64"]) == {1}
+            assert saved_objects(0) == ({1}, {1})
+            assert not (CacheManager.get_alpha_dir(VIDEO) / "obj2" / "00000.png").exists()
+            # An object left without prompts must not make tracking fail.
+            message = ask(ws, "track_forward", start_frame=0)
+            while message["status"] == "tracking":
+                assert message["obj_ids"] == [1]
+                message = receive(ws)
+            assert message == {"status": "completed"}
+
+    def test_clearing_the_only_prompt_returns_no_overlay(self, client):
+        with client.websocket_connect("/ws/editor") as ws:
+            open_session(ws)
+            ws_click(ws, 0, 1)
+
+            reply = ws_click(ws, 0, 1, points=())
+
+            assert reply["mask_base64"] is None
+            assert reply["prompts_cleared"] is True
+            assert saved_objects(0) == (None, None)
+
+    def test_an_empty_click_without_a_prompt_keeps_the_tracked_matte(self, client, engine):
+        with client.websocket_connect("/ws/editor") as ws:
+            open_session(ws)
+            ws_click(ws, 0, 1)
+            message = ask(ws, "track_forward", start_frame=0)
+            while message["status"] == "tracking":
+                message = receive(ws)
+
+            reply = ws_click(ws, 4, 1, points=())
+
+            assert reply["prompts_cleared"] is True
+            assert overlay_objects(reply["mask_base64"]) == {1}
+            assert saved_objects(4) == ({1}, {1})
 
     def test_remove_object_reply_follows_the_contract(self, client):
         with client.websocket_connect("/ws/editor") as ws:
