@@ -381,19 +381,28 @@ const VideoCanvas = ({
   };
 
   // ── Pointer interaction ─────────────────────────────────────────────────
+  /**
+   * Pointer position as a fraction of the picture, clamped to it. `object-contain`
+   * centres the picture in the element and leaves bars around it.
+   */
   const getCoords = (event) => {
     const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
+    if (!canvas) return { x: 0, y: 0, inBars: true };
     const rect = canvas.getBoundingClientRect();
-    return {
-      x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
-    };
+    const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+    const width = canvas.width * scale;
+    const height = canvas.height * scale;
+    const x = (event.clientX - rect.left - (rect.width - width) / 2) / width;
+    const y = (event.clientY - rect.top - (rect.height - height) / 2) / height;
+    const clamp = (value) => Math.max(0, Math.min(1, value));
+    return { x: clamp(x), y: clamp(y), inBars: x !== clamp(x) || y !== clamp(y) };
   };
 
   const handleMouseDown = useCallback((event) => {
     event.preventDefault();
     if (!videoUrl) return;
+    const { x, y, inBars } = getCoords(event);
+    if (inBars) return;
     if (isPlayingRef.current) {
       onPlayToggleRef.current?.(false);
       return;
@@ -401,7 +410,6 @@ const VideoCanvas = ({
     // The backend refuses prompts during a job, so none may enter the history.
     if (locked) return;
 
-    const { x, y } = getCoords(event);
     const mode = clickModeRef.current;
 
     if (mode === 'add' || mode === 'remove') {
