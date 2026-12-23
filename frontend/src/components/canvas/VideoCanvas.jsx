@@ -36,6 +36,7 @@ const VideoCanvas = ({
   totalFrames,
   sourceFps = 0,
   frameStride = 1,
+  locked = false,
   onVideoMetadataLoaded,
   onFrameChange,
   onPlayToggle,
@@ -243,7 +244,7 @@ const VideoCanvas = ({
   }, [clearSignal]);
 
   useEffect(() => {
-    if (!undoSignal) return;
+    if (!undoSignal || locked) return;
     if (!stepPrompts(historyRef.current, currentFrame, activeObjectId, -1)) return;
 
     setShowUndoToast(true);
@@ -256,7 +257,7 @@ const VideoCanvas = ({
   }, [undoSignal]);
 
   useEffect(() => {
-    if (!redoSignal) return;
+    if (!redoSignal || locked) return;
     if (!stepPrompts(historyRef.current, currentFrame, activeObjectId, 1)) return;
 
     syncPrompts();
@@ -397,6 +398,8 @@ const VideoCanvas = ({
       onPlayToggleRef.current?.(false);
       return;
     }
+    // The backend refuses prompts during a job, so none may enter the history.
+    if (locked) return;
 
     const { x, y } = getCoords(event);
     const mode = clickModeRef.current;
@@ -415,7 +418,7 @@ const VideoCanvas = ({
       dragEndRef.current = { x, y };
       drawCanvas();
     }
-  }, [drawCanvas, syncPrompts, sendPrompts, activeObjectId, videoUrl]);
+  }, [drawCanvas, syncPrompts, sendPrompts, activeObjectId, videoUrl, locked]);
 
   const handleMouseMove = useCallback((event) => {
     if (!isDraggingRef.current) return;
@@ -430,7 +433,7 @@ const VideoCanvas = ({
     const { x, y } = getCoords(event);
     const start = dragStartRef.current ?? { x, y };
 
-    if (Math.hypot(x - start.x, y - start.y) > 0.01) {
+    if (!locked && Math.hypot(x - start.x, y - start.y) > 0.01) {
       // SAM 2 takes one box per object per frame, so this replaces any earlier one.
       pushPrompts(historyRef.current, currentFrameRef.current, activeObjectId, {
         box: {
@@ -446,7 +449,7 @@ const VideoCanvas = ({
     dragStartRef.current = null;
     dragEndRef.current = null;
     syncPrompts();
-  }, [syncPrompts, sendPrompts, activeObjectId]);
+  }, [syncPrompts, sendPrompts, activeObjectId, locked]);
 
   const handleMouseLeave = useCallback(() => {
     if (!isDraggingRef.current) return;

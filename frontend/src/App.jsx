@@ -385,6 +385,7 @@ function App() {
               currentFrame={currentFrame}
               totalFrames={totalFrames}
               {...sourceTiming}
+              locked={engine.isTracking || engine.engineBusy}
               onVideoMetadataLoaded={() => {}}
               onFrameChange={setCurrentFrame}
               onPlayToggle={setIsPlaying}
