@@ -11,6 +11,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -19,7 +20,7 @@ import numpy as np
 import pytest
 import torch
 
-from app.services import ai_engine
+from app.services import ai_engine, cache_manager
 from app.services.ai_engine import AIEngine
 from app.services.cache_manager import CacheManager
 from app.services.exporters import ExportWriterError, FFmpegWriter, PngSequenceWriter
@@ -231,6 +232,77 @@ def decode_bt709(path: Path, width: int, height: int) -> np.ndarray:
     return np.frombuffer(result.stdout, np.uint8).reshape(height, width, 3)
 
 
+class TestPngSequenceAlpha:
+    @pytest.mark.parametrize("export_type", ["solid", "overlay"])
+    def test_chosen_background_is_not_transparent(self, make_engine, tmp_path, export_type):
+        out = exported(make_engine(), tmp_path / "out", format="png", type=export_type,
+                       bg_color="green")
+
+        image = load_png(out / "00000.png")
+
+        assert image.shape == (64, 64, 3), "only a transparent export carries alpha"
+        if export_type == "solid":
+            assert image[10, 50].tolist() == [0, 255, 0]
+
+    def test_transparent_carries_the_matte_as_alpha(self, make_engine, tmp_path):
+        out = exported(make_engine(), tmp_path / "out", format="png", type="transparent")
+
+        image = load_png(out / "00000.png")
+
+        assert image.shape == (64, 64, 4)
+        assert image[10, 10, 3] == 255 and image[10, 50, 3] == 0
+
+    def test_luma_matte_is_single_channel(self, make_engine, tmp_path):
+        out = exported(make_engine(), tmp_path / "out", format="png", type="alpha")
+
+        image = load_png(out / "00000.png")
+
+        assert image.shape == (64, 64)
+        assert image[10, 10] == 255 and image[10, 50] == 0
+
+
+class TestResolution:
+    @pytest.mark.parametrize(
+        ("source", "resolution", "expected"),
+        [
+            ((64, 36), "720p", (1280, 720)),
+            ((36, 64), "720p", (720, 1280)),
+            ((64, 48), "720p", (960, 720)),
+            ((48, 64), "1080p", (1080, 1440)),
+            ((200, 64), "720p", (1280, 410)),
+        ],
+    )
+    def test_fits_the_box_without_stretching(self, make_engine, tmp_path, source, resolution, expected):
+        engine = make_engine(*source, frames=1)
+
+        out = exported(engine, tmp_path / "out", format="png", type="solid", resolution=resolution)
+
+        height, width = load_png(out / "00000.png").shape[:2]
+        assert (width, height) == expected
+
+
+class TestFrameRate:
+    @pytest.mark.parametrize(("fps", "frames"), [("60", 60), ("24", 24), ("original", 30)])
+    def test_duration_is_kept(self, make_engine, tmp_path, fps, frames):
+        engine = make_engine(frames=30, fps=30.0)
+
+        info = probe(exported(engine, tmp_path / "out", format="mp4", type="solid", fps=fps))
+
+        assert int(info["nb_read_frames"]) == frames
+        assert float(info["duration"]) == pytest.approx(1.0, abs=0.01)
+
+    def test_frames_are_picked_by_time(self, make_engine, tmp_path):
+        engine = make_engine(frames=4, fps=30.0)
+        alpha_dir = CacheManager.get_alpha_dir(engine.video_id)
+        for index in range(4):
+            save_png(alpha_dir / f"{index:05d}.png", np.full((64, 64), index * 50, np.uint8))
+
+        out = exported(engine, tmp_path / "out", format="png", type="alpha", fps="60")
+
+        values = [int(load_png(p)[0, 0]) for p in sorted(out.glob("*.png"))]
+        assert values == [0, 0, 50, 50, 100, 100, 150, 150]
+
+
 class TestOddDimensions:
     def test_h264_output_is_made_even(self, make_engine, tmp_path):
         engine = make_engine(101, 75)
@@ -281,6 +353,79 @@ class TestColour:
             ).stdout
             alpha = np.frombuffer(alpha, np.uint8).reshape(64, 64)
             assert alpha[10, 10] >= 250 and alpha[10, 50] <= 5
+
+
+def cancel_after_first_frame(engine, monkeypatch):
+    original = engine._composite
+
+    def composite(*args):
+        engine.state.request_cancel()
+        return original(*args)
+
+    monkeypatch.setattr(engine, "_composite", composite)
+
+
+def fail_on_second_frame(engine, monkeypatch):
+    original = engine._composite
+    calls = []
+
+    def composite(*args):
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError("disk full")
+        return original(*args)
+
+    monkeypatch.setattr(engine, "_composite", composite)
+
+
+class TestPartialOutput:
+    @pytest.mark.parametrize("export_format", ["mp4", "mov", "webm", "png"])
+    @pytest.mark.parametrize(
+        ("interrupt", "status"),
+        [(cancel_after_first_frame, "export_cancelled"), (fail_on_second_frame, "export_error")],
+    )
+    def test_nothing_is_left_behind(
+        self, make_engine, monkeypatch, tmp_path, export_format, interrupt, status
+    ):
+        engine = make_engine()
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "mine.txt").write_text("keep")
+        interrupt(engine, monkeypatch)
+
+        result = terminal(export(engine, out, format=export_format, type="solid"))
+
+        assert result["status"] == status
+        assert [p.name for p in out.iterdir()] == ["mine.txt"]
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_existing_output_with_the_same_name_is_untouched(
+        self, make_engine, monkeypatch, tmp_path, fails
+    ):
+        engine = make_engine()
+        out = tmp_path / "out"
+        (out / "rotofox_export_1000").mkdir(parents=True)
+        (out / "rotofox_export_1000" / "00009.png").write_bytes(b"old")
+        (out / "rotofox_export_1000.mp4").write_bytes(b"old")
+        monkeypatch.setattr(ai_engine.time, "time", lambda: 1000.0)
+        if fails:
+            fail_on_second_frame(engine, monkeypatch)
+
+        export(engine, out, format="mp4", type="solid")
+        export(engine, out, format="png", type="solid")
+
+        assert (out / "rotofox_export_1000.mp4").read_bytes() == b"old"
+        assert [p.name for p in (out / "rotofox_export_1000").iterdir()] == ["00009.png"]
+        assert (out / "rotofox_export_1000" / "00009.png").read_bytes() == b"old"
+
+    def test_unreadable_source_frame_fails_instead_of_exporting_black(self, make_engine, tmp_path):
+        engine = make_engine()
+        (CacheManager.get_video_dir(engine.video_id) / "00002.jpg").write_bytes(b"not a jpeg")
+
+        result = terminal(export(engine, tmp_path / "out", format="mp4", type="solid"))
+
+        assert result["status"] == "export_error"
+        assert list((tmp_path / "out").iterdir()) == []
 
 
 class _StuckProcess:
@@ -373,6 +518,60 @@ class TestNonAsciiFolders:
         assert load_png(base / "out" / "00000.png")[0, 0] == 255
 
 
+    def test_reads_and_writes_under_a_vietnamese_path(self, make_engine, monkeypatch, tmp_path):
+        base = tmp_path / "Hưng ảnh"
+        monkeypatch.setattr(cache_manager, "cache_dir", lambda: base / "cache")
+        engine = make_engine()
+
+        out = exported(engine, base / "xuất", format="png", type="solid", bg_color="blue")
+        video = exported(engine, base / "xuất", format="mp4", type="solid")
+
+        image = load_png(out / "00000.png")
+        assert np.abs(image[10, 10].astype(int) - SOURCE_BGR).max() <= 3, "source frame was not read"
+        assert image[10, 50].tolist() == [255, 0, 0]
+        assert int(probe(video)["nb_read_frames"]) == 4
+
+
+class TestExportDoesNotBlockTheEventLoop:
+    def test_cancel_is_handled_while_a_frame_is_being_written(self, make_engine, monkeypatch, tmp_path):
+        engine = make_engine(16, 16, frames=200)
+        writes: list[bool] = []
+
+        async def scenario():
+            loop = asyncio.get_running_loop()
+
+            class SlowWriter:
+                output_path = str(tmp_path / "unused")
+
+                def write(self, _frame, _alpha):
+                    handled = threading.Event()
+                    loop.call_soon_threadsafe(
+                        lambda: (engine.state.request_cancel(), handled.set())
+                    )
+                    writes.append(handled.wait(1.0))
+
+                def close(self):
+                    pass
+
+                def abort(self):
+                    pass
+
+            monkeypatch.setattr(engine, "_build_writer", lambda *_args: (SlowWriter(), False))
+            messages = []
+
+            async def send(payload):
+                messages.append(payload)
+
+            engine.state.start_export()
+            await engine.run_export(send, {"export_path": str(tmp_path / "out")})
+            return messages
+
+        messages = asyncio.run(scenario())
+
+        assert writes == [True], "the loop must stay free and cancel must stop the next frame"
+        assert terminal(messages)["status"] == "export_cancelled"
+
+
 class _FakeMatting:
     """Copies the seed mask to every frame, like a matting model that never moves."""
 
@@ -448,3 +647,63 @@ class TestRefinement:
         mattes = self._mattes(engine, tmp_path)
 
         assert all(m[10, 50] == 0 for m in mattes)
+
+
+class TestExportEnding:
+    """The terminal message may only go out once the engine accepts new work."""
+
+    def test_reload_then_release_then_terminal_then_ready(self, make_engine, monkeypatch, tmp_path):
+        engine = make_engine()
+        events: list[tuple] = []
+        monkeypatch.setattr(
+            engine, "reload_after_export",
+            lambda: events.append(("reload", engine.state.is_busy)),
+        )
+
+        async def send(payload):
+            if payload["status"] != "export_progress":
+                events.append((payload["status"], engine.state.is_busy))
+
+        engine.state.start_export()
+        asyncio.run(engine.run_export(send, {"export_path": str(tmp_path / "out")}))
+
+        assert events == [("reload", True), ("export_completed", False), ("engine_ready", False)]
+
+    @pytest.mark.parametrize("broken", ["no_video", "no_frames", "bad_folder"])
+    def test_rejected_export_releases_the_engine(self, make_engine, tmp_path, broken):
+        engine = make_engine(frames=0 if broken == "no_frames" else 1)
+        out = tmp_path / "out"
+        if broken == "no_video":
+            engine.video_id = None
+        if broken == "bad_folder":
+            out.write_text("a file, not a folder")
+
+        messages = export(engine, out)
+
+        assert [m["status"] for m in messages] == ["export_error", "engine_ready"]
+        assert not engine.state.is_busy
+
+    def test_engine_is_released_when_the_client_is_gone(self, make_engine, tmp_path):
+        engine = make_engine()
+
+        async def send(_payload):
+            raise RuntimeError("socket closed")
+
+        engine.state.start_export()
+        with pytest.raises(RuntimeError):
+            asyncio.run(engine.run_export(send, {"export_path": str(tmp_path / "out")}))
+
+        assert not engine.state.is_busy
+
+    def test_engine_is_released_when_the_reload_raises(self, make_engine, monkeypatch, tmp_path):
+        engine = make_engine()
+
+        def boom():
+            raise MemoryError
+
+        monkeypatch.setattr(engine, "reload_after_export", boom)
+
+        with pytest.raises(MemoryError):
+            export(engine, tmp_path / "out")
+
+        assert not engine.state.is_busy

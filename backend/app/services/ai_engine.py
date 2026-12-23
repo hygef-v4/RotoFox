@@ -648,10 +648,7 @@ class AIEngine:
         Returns:
             An 8-bit single-channel matte, or None when the file is missing.
         """
-        if not path.exists():
-            return None
-
-        raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        raw = read_image(path, cv2.IMREAD_UNCHANGED)
         if raw is None:
             return None
 
@@ -875,15 +872,39 @@ class AIEngine:
             MemoryManager.cleanup()
 
     async def run_export(self, send_json, settings: dict[str, Any]) -> None:
-        """Composite frames and mattes into the requested output format.
+        """Run one export job and report how it ended.
 
         Args:
             send_json: Coroutine accepting one dict, used to reach the client.
             settings: Export options from the UI.
         """
+        try:
+            try:
+                result = await self._render_export(send_json, settings)
+            except ExportWriterError as exc:
+                logger.error("Export failed: %s", exc)
+                result = {"status": "export_error", "message": str(exc)}
+            except Exception as exc:  # noqa: BLE001 - surfaced to the user
+                logger.exception("Export failed: %s", exc)
+                result = {"status": "export_error", "message": str(exc)}
+            # Bring the tracking model back while the job still counts as busy,
+            # so no click or new export can race the reload.
+            await asyncio.to_thread(self.reload_after_export)
+        finally:
+            self.state.finish_export()
+        # Only now: the client may act on either message immediately.
+        await send_json(result)
+        await send_json({"status": "engine_ready"})
+
+    async def _render_export(self, send_json, settings: dict[str, Any]) -> dict[str, Any]:
+        """Composite frames and mattes into the requested output format.
+
+        Returns:
+            The terminal message. Unless it reports completion, nothing this
+            call created is left on disk.
+        """
         if not self.video_id:
-            await send_json({"status": "export_error", "message": "No video is loaded."})
-            return
+            return {"status": "export_error", "message": "No video is loaded."}
 
         export_format = str(settings.get("format", "mp4")).lower()
         export_type = str(settings.get("type", "alpha")).lower()
@@ -902,14 +923,19 @@ class AIEngine:
         frame_paths = sorted(video_dir.glob("*.jpg"))
         total_frames = len(frame_paths)
         if total_frames == 0:
-            await send_json({"status": "export_error", "message": "No frames to export."})
-            return
+            return {"status": "export_error", "message": "No frames to export."}
+
+        # Resample by time: another frame rate must not change speed or length.
+        output_frames = max(1, round(total_frames * fps / self.video_fps))
 
         export_w, export_h = self.video_width, self.video_height
-        if resolution == "1080p":
-            export_w, export_h = 1920, 1080
-        elif resolution == "720p":
-            export_w, export_h = 1280, 720
+        box = {"1080p": (1920, 1080), "720p": (1280, 720)}.get(resolution)
+        if box:
+            # Fit inside the box (turned for portrait) without stretching.
+            if export_h > export_w:
+                box = box[::-1]
+            scale = min(box[0] / export_w, box[1] / export_h)
+            export_w, export_h = (max(2, 2 * round(side * scale / 2)) for side in (export_w, export_h))
 
         bg_colors = {
             "green": (0, 255, 0),
@@ -923,15 +949,22 @@ class AIEngine:
         try:
             export_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            await send_json({
+            return {
                 "status": "export_error",
                 "message": f"Cannot write to the export folder {export_dir}: {exc}",
-            })
-            return
+            }
 
-        stem = f"rotofox_export_{int(time.time())}"
+        # Never reuse a name: whatever is at `target` is this export's to delete.
+        suffix = {"png": "", "mov": ".mov", "webm": ".webm"}.get(export_format, ".mp4")
+        base = stem = f"rotofox_export_{int(time.time())}"
+        number = 1
+        while (export_dir / f"{stem}{suffix}").exists():
+            number += 1
+            stem = f"{base}_{number}"
+        target = export_dir / f"{stem}{suffix}"
+
         writer = None
-
+        completed = False
         try:
             refined_dir = await self._refine_with_matanyone(send_json, video_dir)
             alpha_dir = CacheManager.get_alpha_dir(self.video_id)
@@ -940,16 +973,12 @@ class AIEngine:
                 export_format, export_type, export_dir, stem, export_w, export_h, fps
             )
 
-            report_every = max(1, total_frames // 50)
-
-            for index, frame_path in enumerate(frame_paths):
-                if self.state.cancel_requested:
-                    await send_json({"status": "export_cancelled"})
-                    return
-
-                frame = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+            def render(frame_path: Path) -> None:
+                frame = read_image(frame_path, cv2.IMREAD_COLOR)
                 if frame is None:
-                    frame = np.zeros((self.video_height, self.video_width, 3), dtype=np.uint8)
+                    raise ExportWriterError(
+                        f"Could not read source frame {frame_path.name}. Import the video again."
+                    )
 
                 name = f"{int(frame_path.stem):05d}.png"
                 matte = None
@@ -965,42 +994,49 @@ class AIEngine:
                     matte = cv2.resize(matte, (export_w, export_h), interpolation=cv2.INTER_LINEAR)
 
                 out_frame, out_alpha = self._composite(frame, matte, export_type, bgr_color)
-                writer.write(out_frame, out_alpha if needs_alpha or export_format == "png" else None)
+                # A solid or overlay export must stay opaque, also as PNG.
+                writer.write(out_frame, out_alpha if needs_alpha or export_type == "alpha" else None)
 
-                if index % report_every == 0 or index == total_frames - 1:
+            report_every = max(1, output_frames // 50)
+
+            for index in range(output_frames):
+                if self.state.cancel_requested:
+                    break
+                source = min(total_frames - 1, int(index * self.video_fps / fps + 1e-6))
+                # Off the event loop, so Cancel is received while frames render.
+                await asyncio.to_thread(render, frame_paths[source])
+
+                if index % report_every == 0 or index == output_frames - 1:
                     await send_json({
                         "status": "export_progress",
                         # Refinement occupies the first 40% of the bar.
-                        "progress": 40 + int((index + 1) / total_frames * 60)
-                        if refined_dir else int((index + 1) / total_frames * 100),
-                        "message": f"Rendering frame {index + 1}/{total_frames}...",
+                        "progress": 40 + int((index + 1) / output_frames * 60)
+                        if refined_dir else int((index + 1) / output_frames * 100),
+                        "message": f"Rendering frame {index + 1}/{output_frames}...",
                     })
-                    await asyncio.sleep(0)
+
+            if self.state.cancel_requested:
+                return {"status": "export_cancelled"}
 
             final_output_path = str(Path(writer.output_path).resolve())
-            writer.close()
-            writer = None
-
-            await send_json({
-                "status": "export_completed",
-                "file_path": final_output_path,
-            })
+            await asyncio.to_thread(writer.close)
+            completed = True
             logger.info("Export complete: %s", final_output_path)
+            return {"status": "export_completed", "file_path": final_output_path}
 
-        except ExportWriterError as exc:
-            logger.error("Export failed: %s", exc)
-            await send_json({"status": "export_error", "message": str(exc)})
-        except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            logger.exception("Export failed: %s", exc)
-            await send_json({"status": "export_error", "message": str(exc)})
         finally:
-            if writer is not None:
-                with contextlib.suppress(Exception):
-                    writer.close()
-            self.state.finish_export()
-            # Bring the tracking model back so the user can keep editing.
-            await asyncio.to_thread(self.reload_after_export)
-            await send_json({"status": "engine_ready"})
+            if not completed:
+                # Stop the encoder first: Windows cannot delete an open file.
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.abort()
+                try:
+                    if target.is_dir():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Could not remove the partial export %s: %s", target, exc)
 
     @staticmethod
     def _composite(
