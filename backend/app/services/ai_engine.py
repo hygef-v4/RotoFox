@@ -544,21 +544,14 @@ class AIEngine:
             start_frame: Frame to start from. Defaults to the earliest annotation.
             reverse: Track backwards through the timeline instead of forwards.
         """
-        if not self.state.is_tracking or not self.inference_state:
-            logger.warning("Propagation requested while not tracking or with no state")
+        if not self.state.is_tracking:
+            logger.warning("Propagation requested while not tracking")
             return
-
-        if start_frame is not None and (reverse or start_frame > 0):
-            self._clear_stale_non_cond_memory(start_frame, reverse=reverse)
-
-        logger.info(
-            "Starting propagation from frame %s (%s)",
-            start_frame, "backward" if reverse else "forward",
-        )
 
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=32)
         SENTINEL = object()
+        abandoned = threading.Event()
 
         def publish(item) -> None:
             """Hand an item to the event loop, blocking when the queue is full."""
@@ -573,6 +566,8 @@ class AIEngine:
                         reverse=reverse,
                     )
                     for frame_idx, obj_ids, mask_logits in generator:
+                        if abandoned.is_set():
+                            return
                         if self.state.cancel_requested:
                             publish(("cancelled", frame_idx))
                             return
@@ -586,21 +581,31 @@ class AIEngine:
             finally:
                 asyncio.run_coroutine_threadsafe(queue.put(SENTINEL), loop)
 
-        task = loop.run_in_executor(None, worker)
-
-        total_timeline = max(self.state.total_frames or self.frame_count, 1)
-        if start_frame is not None:
-            expected_span = (start_frame + 1) if reverse else max(1, total_timeline - start_frame)
-        else:
-            expected_span = total_timeline
-        processed_count = 0
+        task = None
+        item = None
+        outcome: dict[str, Any] | None = None
 
         try:
-            while True:
-                item = await queue.get()
-                if item is SENTINEL:
-                    break
+            if not self.inference_state:
+                raise RuntimeError("No video is loaded into the AI engine.")
 
+            if start_frame is not None and (reverse or start_frame > 0):
+                self._clear_stale_non_cond_memory(start_frame, reverse=reverse)
+
+            logger.info(
+                "Starting propagation from frame %s (%s)",
+                start_frame, "backward" if reverse else "forward",
+            )
+            task = loop.run_in_executor(None, worker)
+
+            total_timeline = max(self.state.total_frames or self.frame_count, 1)
+            if start_frame is not None:
+                expected_span = (start_frame + 1) if reverse else max(1, total_timeline - start_frame)
+            else:
+                expected_span = total_timeline
+            processed_count = 0
+
+            while (item := await queue.get()) is not SENTINEL:
                 kind = item[0]
                 if kind == "frame":
                     _, frame_idx, obj_ids, overlay = item
@@ -614,15 +619,31 @@ class AIEngine:
                         "mask_base64": overlay,
                     })
                 elif kind == "cancelled":
-                    await send_json({"status": "cancelled", "frame": item[1]})
+                    outcome = {"status": "cancelled", "frame": item[1]}
                 elif kind == "completed":
-                    await send_json({"status": "completed"})
+                    outcome = {"status": "completed"}
                 elif kind == "error":
-                    await send_json({"status": "error", "message": str(item[1])})
+                    outcome = {"status": "tracking_error", "message": str(item[1])}
+        except Exception as exc:  # noqa: BLE001 - reported below
+            logger.exception("Propagation aborted: %s", exc)
+            outcome = {"status": "tracking_error", "message": str(exc)}
         finally:
-            await task
-            self.state.finish_tracking()
-            MemoryManager.cleanup()
+            # However the loop above ended, stop the worker and keep draining:
+            # it blocks in publish() for as long as the queue is full.
+            abandoned.set()
+            try:
+                if task is not None:
+                    while item is not SENTINEL:
+                        item = await queue.get()
+                    await task
+            finally:
+                self.state.finish_tracking()
+                MemoryManager.cleanup()
+
+        # Sent last, so the client can start new work as soon as it hears this.
+        if outcome is not None:
+            with contextlib.suppress(Exception):
+                await send_json(outcome)
 
     # ── Export ────────────────────────────────────────────────────────────
 

@@ -1,0 +1,268 @@
+"""Session behaviour: masks and prompts survive edits, and jobs never wedge the engine.
+
+SAM 2 is replaced by a fake with the same call signatures and the same awkward
+corners as the real predictor. No weights, no GPU.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import io
+import json
+import threading
+from pathlib import Path
+
+import anyio
+import cv2
+import numpy as np
+import pytest
+import torch
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.api import websockets
+from app.api.connection import ConnectionManager
+from app.core import security
+from app.core.engine_state import EngineState
+from app.services import ai_engine as ai_engine_module
+from app.services import model_manager
+from app.services.ai_engine import AIEngine
+from app.services.cache_manager import CacheManager
+from app.services.model_manager import ModelManager
+
+SIZE = 16
+VIDEO = "video_1"
+
+
+class FakePredictor:
+    """Object ``k`` always predicts its own 4-pixel wide column, from its first prompt frame on."""
+
+    def init_state(self, video_path):
+        frames = len(list(Path(video_path).glob("*.jpg")))
+        return {"owner": self, "num_frames": frames, "obj_ids": [], "prompts": set()}
+
+    def reset_state(self, state):
+        state["obj_ids"].clear()
+        state["prompts"].clear()
+
+    @staticmethod
+    def _logits(obj_ids, visible):
+        logits = torch.full((len(obj_ids), 1, SIZE, SIZE), -10.0)
+        for index, obj_id in enumerate(obj_ids):
+            if obj_id in visible:
+                logits[index, 0, :, (obj_id - 1) * 4 : obj_id * 4] = 10.0
+        return logits
+
+    def _frame_output(self, state, frame_idx):
+        visible = {o for f, o in state["prompts"] if f == frame_idx}
+        return frame_idx, state["obj_ids"], self._logits(state["obj_ids"], visible)
+
+    def add_new_points_or_box(self, inference_state, frame_idx, obj_id, points=None,
+                              labels=None, clear_old_points=True, box=None):
+        if obj_id not in inference_state["obj_ids"]:
+            inference_state["obj_ids"].append(obj_id)
+        inference_state["prompts"].add((frame_idx, obj_id))
+        return self._frame_output(inference_state, frame_idx)
+
+    def clear_all_prompts_in_frame(self, inference_state, frame_idx, obj_id, need_output=True):
+        assert obj_id in inference_state["obj_ids"], "real SAM 2 would allocate a phantom object"
+        inference_state["prompts"].discard((frame_idx, obj_id))
+        return self._frame_output(inference_state, frame_idx) if need_output else None
+
+    def remove_object(self, inference_state, obj_id, strict=False, need_output=True):
+        if obj_id not in inference_state["obj_ids"]:
+            return inference_state["obj_ids"], []
+        if len(inference_state["obj_ids"]) == 1:
+            self.reset_state(inference_state)
+            return inference_state["obj_ids"], []
+        touched = sorted({f for f, o in inference_state["prompts"] if o == obj_id})
+        inference_state["prompts"] = {p for p in inference_state["prompts"] if p[1] != obj_id}
+        inference_state["obj_ids"] = [o for o in inference_state["obj_ids"] if o != obj_id]
+        updated = [(f, self._frame_output(inference_state, f)[2]) for f in touched] if need_output else []
+        return inference_state["obj_ids"], updated
+
+    def propagate_in_video(self, inference_state, start_frame_idx=None, reverse=False):
+        obj_ids = inference_state["obj_ids"]
+        first = {o: min((f for f, p in inference_state["prompts"] if p == o), default=None) for o in obj_ids}
+        if not obj_ids or None in first.values():
+            raise RuntimeError("No input points or masks are provided; please add inputs first.")
+        for frame_idx in range(inference_state["num_frames"]):
+            visible = {o for o in obj_ids if frame_idx >= first[o]}
+            yield frame_idx, obj_ids, self._logits(obj_ids, visible)
+
+
+def write_frames(video_id=VIDEO, count=6):
+    video_dir = CacheManager.get_video_dir(video_id)
+    for index in range(count):
+        Image.new("RGB", (SIZE, SIZE)).save(video_dir / f"{index:05d}.jpg")
+
+
+def new_engine(monkeypatch) -> AIEngine:
+    engine = AIEngine(auto_init=False)
+    engine.device = torch.device("cpu")
+    engine._initialized = True
+
+    def build(model_id):
+        engine.predictor = FakePredictor()
+        engine.active_model_id = model_id
+
+    monkeypatch.setattr(engine, "_build_predictor", build)
+    build("tiny")
+    return engine
+
+
+@pytest.fixture(autouse=True)
+def fake_runtime(isolated_app_data, monkeypatch):
+    """Keep SAM 2, the GPU and the developer's real checkpoint config out of every test."""
+    monkeypatch.setattr(ai_engine_module, "SAM2_AVAILABLE", True)
+    monkeypatch.setattr(ai_engine_module.MemoryManager, "cleanup", staticmethod(lambda: None))
+    monkeypatch.setattr(model_manager, "config_file", lambda: isolated_app_data / "rotofox_config.json")
+    monkeypatch.setattr(model_manager, "default_checkpoints_dir", lambda: isolated_app_data / "checkpoints")
+    monkeypatch.setattr(ModelManager, "_custom_checkpoints_dir", None)
+    monkeypatch.setattr(ModelManager, "_config_loaded", True)
+    EngineState().reset()
+    yield
+    EngineState().reset()
+
+
+@pytest.fixture
+def engine(monkeypatch) -> AIEngine:
+    write_frames()
+    engine = new_engine(monkeypatch)
+    engine.load_video(VIDEO)
+    return engine
+
+
+@pytest.fixture
+def client(engine, monkeypatch) -> TestClient:
+    monkeypatch.setattr(websockets, "ai_engine", engine)
+    monkeypatch.setattr(websockets, "manager", ConnectionManager())
+    monkeypatch.setattr(security, "_session_token", None)
+    app = FastAPI()
+    app.include_router(websockets.router)
+    return TestClient(app)
+
+
+def click(engine, frame_idx, obj_id):
+    return engine.add_point_or_box(frame_idx, obj_id, [[0.5, 0.5]], [1], None)
+
+
+def unload_and_restore(engine):
+    """What a MatAnyone export does to the tracking model."""
+    engine.predictor = None
+    engine.inference_state = None
+    engine.reload_after_export()
+
+
+def track(engine):
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+
+    engine.state.start_tracking(engine.video_id, engine.frame_count)
+    asyncio.run(asyncio.wait_for(engine.run_propagation(send), 20))
+    return sent
+
+
+def objects_in(matte) -> set[int]:
+    return {k for k in range(1, 5) if matte[:, (k - 1) * 4 : k * 4].any()}
+
+
+def overlay_objects(overlay_b64) -> set[int]:
+    rgba = np.array(Image.open(io.BytesIO(base64.b64decode(overlay_b64))))
+    return objects_in(rgba[:, :, 3])
+
+
+def saved_objects(frame_idx) -> tuple[set[int] | None, set[int] | None]:
+    """Objects visible in the saved (matte, overlay) of a frame; None when the file is absent."""
+    matte_path = CacheManager.get_alpha_dir(VIDEO) / f"{frame_idx:05d}.png"
+    mask_path = CacheManager.get_mask_dir(VIDEO) / f"{frame_idx:05d}.png"
+    matte = objects_in(cv2.imread(str(matte_path), cv2.IMREAD_GRAYSCALE)) if matte_path.exists() else None
+    overlay = (
+        overlay_objects(base64.b64encode(mask_path.read_bytes())) if mask_path.exists() else None
+    )
+    return matte, overlay
+
+
+# ── Propagation job lifecycle ─────────────────────────────────────────────
+
+
+class TestPropagationLifecycle:
+    def test_a_client_that_stops_receiving_does_not_wedge_the_engine(self, engine):
+        write_frames(count=40)  # more than the 32 results the queue holds
+        engine.load_video(VIDEO)
+        click(engine, 0, 1)
+        loop = asyncio.new_event_loop()
+
+        async def send(payload):
+            raise RuntimeError("socket closed")
+
+        def run():
+            engine.state.start_tracking(VIDEO, 40)
+            # Unwedging a failed run cancels pieces of it, which raises; the assert reports that.
+            with contextlib.suppress(BaseException):
+                loop.run_until_complete(engine.run_propagation(send))
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(10)
+        stuck = thread.is_alive()
+        # Unwedge the worker on failure, otherwise pytest cannot exit.
+        while thread.is_alive():
+            loop.call_soon_threadsafe(lambda: [
+                t.cancel() for t in asyncio.all_tasks(loop)
+                if t.get_coro().__qualname__ == "Queue.put"
+            ])
+            thread.join(0.05)
+
+        assert not stuck, "run_propagation never finished"
+        assert not engine.state.is_busy
+
+    @pytest.mark.parametrize("outcome", ["completed", "cancelled", "tracking_error"])
+    def test_terminal_messages_are_sent_once_the_engine_is_idle(self, engine, outcome):
+        if outcome != "tracking_error":
+            click(engine, 0, 1)
+        seen = []
+
+        async def send(payload):
+            seen.append((payload["status"], engine.state.is_busy))
+
+        engine.state.start_tracking(VIDEO, engine.frame_count)
+        if outcome == "cancelled":
+            engine.state.request_cancel()
+        asyncio.run(asyncio.wait_for(engine.run_propagation(send), 20))
+
+        assert seen[-1] == (outcome, False)
+
+
+# ── WebSocket handler ─────────────────────────────────────────────────────
+
+
+def receive(ws) -> dict:
+    """``receive_json`` with a deadline, so a dead handler fails the test instead of hanging it."""
+
+    async def next_message():
+        with anyio.fail_after(5):
+            return await ws._send_rx.receive()
+
+    message = ws.portal.call(next_message)
+    ws._raise_on_close(message)
+    return json.loads(message["text"])
+
+
+def ask(ws, action, **fields) -> dict:
+    ws.send_json({"action": action, **fields})
+    return receive(ws)
+
+
+def ws_click(ws, frame_idx, obj_id, points=((0.5, 0.5),)) -> dict:
+    return ask(ws, "click", frame_idx=frame_idx, obj_id=obj_id,
+               points=list(points), labels=[1] * len(points), box=None)
+
+
+def open_session(ws, video_id=VIDEO) -> dict:
+    return ask(ws, "set_video_id", video_id=video_id)
