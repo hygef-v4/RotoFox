@@ -24,6 +24,7 @@ import base64
 import contextlib
 import io
 import logging
+import shutil
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -43,6 +44,8 @@ from app.services.exporters import (
     OpenCvWriter,
     PngSequenceWriter,
     find_ffmpeg,
+    read_image,
+    write_image,
 )
 from app.services.matting_engine import MatAnyoneUnavailable, MattingEngine
 from app.services.memory_manager import MemoryManager
@@ -90,15 +93,19 @@ class AIEngine:
         self.video_width: int = 1280
         self.video_height: int = 720
         self.video_fps: float = 25.0
+        self._fps_by_video: dict[str, float] = {}
         self.frame_count: int = 0
         self.interaction_frames: set[int] = set()
         self.tracked_objects: set[int] = set()
+        # The clicks behind each (frame, object), kept because SAM 2's own copy is
+        # lost whenever its inference state is rebuilt.
+        self.prompts: dict[tuple[int, int], dict[str, Any]] = {}
         self.active_model_id: str | None = None
         self.device: torch.device = self._select_device()
         self.matting: MattingEngine = MattingEngine(self.device)
 
-        if auto_init and SAM2_AVAILABLE:
-            self._init_model()
+        if auto_init:
+            self.ensure_initialized()
 
     # ── Device and precision ──────────────────────────────────────────────
 
@@ -146,10 +153,11 @@ class AIEngine:
         with self._init_lock:
             if not self._initialized:
                 self._init_model()
+                # Only once loaded: a caller that sees this set skips the lock.
+                self._initialized = True
 
     def _init_model(self) -> None:
         """Load the best checkpoint present on disk, largest first."""
-        self._initialized = True
         found_model = next(
             (mid for mid in ("large", "base", "small", "tiny") if ModelManager.is_downloaded(mid)),
             None,
@@ -167,6 +175,22 @@ class AIEngine:
             logger.exception("Could not load initial model %s: %s", found_model, exc)
             self.predictor = None
             self.active_model_id = None
+
+    def rescan_models(self) -> None:
+        """Reload after the checkpoints folder changed, keeping the active model if it is there.
+
+        The video state is dropped with the old predictor; the caller reloads it.
+        """
+        with self._init_lock:
+            active = self.active_model_id
+            self.predictor = None
+            self.inference_state = None
+            MemoryManager.cleanup()
+            if SAM2_AVAILABLE and active and ModelManager.is_downloaded(active):
+                self._build_predictor(active)
+            else:
+                self._init_model()
+            self._initialized = True
 
     def _build_predictor(self, model_id: str) -> None:
         """Construct the SAM 2 video predictor for a given model id."""
@@ -229,6 +253,11 @@ class AIEngine:
         Raises:
             RuntimeError: If no model is loaded or the frame cache is empty.
         """
+        # Only /upload knows the extracted frame rate, and it has to survive a
+        # load that fails because no model is installed yet.
+        if fps and fps > 0:
+            self._fps_by_video[video_id] = fps
+
         self.ensure_initialized()
         if not SAM2_AVAILABLE or self.predictor is None:
             raise RuntimeError(
@@ -250,11 +279,7 @@ class AIEngine:
             self.video_width, self.video_height = 1280, 720
 
         self.frame_count = len(frames)
-        if fps and fps > 0:
-            self.video_fps = fps
-
-        self.interaction_frames = set()
-        self.tracked_objects = set()
+        self.video_fps = self._fps_by_video.get(video_id, self.video_fps)
 
         # Release the previous state before allocating a new one, or peak VRAM
         # briefly holds two full videos' worth of image features.
@@ -271,7 +296,24 @@ class AIEngine:
             self.inference_state = self.predictor.init_state(video_path=str(video_dir))
             self.predictor.reset_state(self.inference_state)
 
+        if video_id != self.video_id:
+            self.prompts.clear()
+            self.interaction_frames = set()
+            self.tracked_objects = set()
         self.video_id = video_id
+        self._replay_prompts()
+
+    def _replay_prompts(self) -> None:
+        """Give a rebuilt SAM 2 state the clicks the previous one held."""
+        with self._amp():
+            for (frame_idx, obj_id), prompt in self.prompts.items():
+                self.predictor.add_new_points_or_box(
+                    inference_state=self.inference_state,
+                    frame_idx=frame_idx,
+                    obj_id=obj_id,
+                    clear_old_points=True,
+                    **prompt,
+                )
 
     def reload_after_export(self) -> None:
         """Restore the tracking model and video state after an export.
@@ -319,7 +361,7 @@ class AIEngine:
             ValueError: If neither points nor a box were supplied, or the
                 point and label counts disagree.
         """
-        if not self.inference_state:
+        if not self.inference_state or self.predictor is None:
             raise RuntimeError("No video is loaded into the AI engine.")
 
         abs_points = abs_labels = abs_box = None
@@ -361,11 +403,54 @@ class AIEngine:
                 clear_old_points=True,
             )
 
-        overlay, _, _ = self._render_masks(out_obj_ids, out_mask_logits)
-        return overlay
+        self.prompts[(frame_idx, obj_id)] = {
+            "points": abs_points, "labels": abs_labels, "box": abs_box,
+        }
+
+        # Save the click itself, so it outlives the client's cache and is exported
+        # without tracking. Only the clicked object is taken from the prediction:
+        # SAM 2 reports the others as empty on frames it has not tracked.
+        index = [int(o) for o in out_obj_ids].index(obj_id)
+        overlay, combined, per_object = self._render_masks(
+            [obj_id], out_mask_logits[index : index + 1]
+        )
+        return self._persist_masks(frame_idx, overlay, combined, per_object)
+
+    def clear_frame_prompts(self, frame_idx: int, obj_id: int) -> str | None:
+        """Drop one object's clicks on one frame, and its matte there.
+
+        Returns:
+            The overlay of what the frame still holds, or None.
+
+        Raises:
+            RuntimeError: If no video is loaded.
+        """
+        if not self.video_id:
+            raise RuntimeError("No video is loaded into the AI engine.")
+
+        # With no click to undo, a tracked matte on this frame is left alone.
+        if self.prompts.pop((frame_idx, obj_id), None) is None:
+            return self._saved_overlay(frame_idx)
+
+        has_prompts = any(key[1] == obj_id for key in self.prompts)
+        state = self.inference_state
+        if state and self.predictor is not None and obj_id in state["obj_ids"]:
+            self.predictor.clear_all_prompts_in_frame(state, frame_idx, obj_id, need_output=False)
+            # SAM 2 refuses to track while it holds an object with no prompt at all.
+            if not has_prompts:
+                self.predictor.remove_object(state, obj_id, need_output=False)
+        if not has_prompts:
+            self.tracked_objects.discard(obj_id)
+
+        obj_dir = self._object_dirs().get(obj_id)
+        if obj_dir:
+            (obj_dir / f"{frame_idx:05d}.png").unlink(missing_ok=True)
+        self._rewrite_frame(frame_idx)
+        self._discard_refined()
+        return self._saved_overlay(frame_idx)
 
     def remove_object(self, obj_id: int, frame_idx: int | None = None) -> tuple[str | None, list[int]]:
-        """Remove a mask layer and return the refreshed overlay for a frame.
+        """Remove a mask layer from every frame and return one frame's overlay.
 
         Args:
             obj_id: Layer to remove.
@@ -376,35 +461,27 @@ class AIEngine:
             None when the frame has no masks left, which the caller must
             forward so the canvas clears itself.
         """
-        if not self.inference_state or self.predictor is None:
+        if not self.video_id:
             return None, []
 
-        try:
-            remaining_ids, updated_frames = self.predictor.remove_object(
-                self.inference_state, obj_id
-            )
-        except Exception as exc:
-            logger.exception("Could not remove object %s: %s", obj_id, exc)
-            return None, sorted(self.tracked_objects)
+        # SAM 2 may not know the object (the backend restarted since it was
+        # tracked); its saved mattes have to go either way.
+        if self.inference_state and self.predictor is not None:
+            self.predictor.remove_object(self.inference_state, obj_id, need_output=False)
 
         self.tracked_objects.discard(obj_id)
-        logger.info("Removed object %s; %s remaining", obj_id, list(remaining_ids))
-
+        self.prompts = {key: value for key, value in self.prompts.items() if key[1] != obj_id}
+        obj_dir = self._object_dirs().get(obj_id)
+        affected = sorted(int(p.stem) for p in obj_dir.glob("*.png")) if obj_dir else []
         self._delete_object_alpha(obj_id)
+        for index in affected:
+            self._rewrite_frame(index, exclude=(obj_id,))
+        self._discard_refined()
 
-        # SAM 2 returns a *list* of (frame_idx, masks) tuples. The original code
-        # tested `isinstance(updated_frames, dict)`, which is never true, so this
-        # method always returned None and the canvas kept showing the deleted
-        # object until the user navigated away.
-        if frame_idx is not None:
-            for updated_idx, masks in updated_frames or []:
-                if updated_idx == frame_idx:
-                    overlay, _, _ = self._render_masks(list(remaining_ids), masks)
-                    return overlay, list(remaining_ids)
-
-        # Removing the final object clears the whole state and yields an empty
-        # list; the caller still needs to be told to wipe the overlay.
-        return None, list(remaining_ids)
+        remaining = sorted((self.tracked_objects | set(self._object_dirs())) - {obj_id})
+        logger.info("Removed object %s; %s remaining", obj_id, remaining)
+        overlay = None if frame_idx is None else self._saved_overlay(frame_idx)
+        return overlay, remaining
 
     def clear_all_prompts(self) -> None:
         """Reset SAM 2 state and delete every generated mask for this video."""
@@ -412,6 +489,8 @@ class AIEngine:
             self.predictor.reset_state(self.inference_state)
         if self.video_id:
             CacheManager.clear_masks(self.video_id)
+            self._discard_refined()
+        self.prompts.clear()
         self.interaction_frames.clear()
         self.tracked_objects.clear()
         logger.info("Cleared prompts and masks for %s", self.video_id)
@@ -439,26 +518,51 @@ class AIEngine:
         binary = (out_mask_logits > 0.0).detach().cpu().numpy()
         binary = binary.reshape(len(out_obj_ids), *binary.shape[-2:])
 
-        height, width = binary.shape[-2:]
+        per_object = {
+            int(obj_id): binary[index].astype(np.uint8) * 255
+            for index, obj_id in enumerate(out_obj_ids)
+        }
+        overlay_b64, combined = self._compose(per_object)
+        return overlay_b64, combined, per_object
+
+    @staticmethod
+    def _compose(layers: dict[int, np.ndarray]) -> tuple[str, np.ndarray]:
+        """Colourise per-object mattes into one overlay and union them into one matte."""
+        height, width = next(iter(layers.values())).shape
         rgba = np.zeros((height, width, 4), dtype=np.uint8)
         combined = np.zeros((height, width), dtype=np.uint8)
-        per_object: dict[int, np.ndarray] = {}
 
-        for index, obj_id in enumerate(out_obj_ids):
-            mask = binary[index]
-            colour = PALETTE.get(((int(obj_id) - 1) % 7) + 1, [255, 255, 255, 150])
-            rgba[mask] = colour
-
-            alpha = np.zeros((height, width), dtype=np.uint8)
-            alpha[mask] = 255
-            per_object[int(obj_id)] = alpha
+        for obj_id, alpha in layers.items():
+            mask = alpha > 127
+            rgba[mask] = PALETTE.get(((obj_id - 1) % 7) + 1, [255, 255, 255, 150])
             combined[mask] = 255
 
         buffer = io.BytesIO()
         Image.fromarray(rgba, "RGBA").save(buffer, format="PNG", optimize=False)
-        overlay_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        return base64.b64encode(buffer.getvalue()).decode("utf-8"), combined
 
-        return overlay_b64, combined, per_object
+    def _object_dirs(self) -> dict[int, Path]:
+        """Map object id to the directory holding its saved mattes."""
+        if not self.video_id:
+            return {}
+        alpha_dir = CacheManager.get_alpha_dir(self.video_id)
+        return {
+            int(p.name[3:]): p
+            for p in alpha_dir.glob("obj*")
+            if p.is_dir() and p.name[3:].isdigit()
+        }
+
+    def _read_object_mattes(self, frame_idx: int, exclude: Any = ()) -> dict[int, np.ndarray]:
+        """Return the saved matte of every object on a frame, apart from ``exclude``."""
+        mattes: dict[int, np.ndarray] = {}
+        for obj_id, obj_dir in self._object_dirs().items():
+            path = obj_dir / f"{frame_idx:05d}.png"
+            if obj_id in exclude or not path.exists():
+                continue
+            matte = read_image(path, cv2.IMREAD_GRAYSCALE)
+            if matte is not None:
+                mattes[obj_id] = matte
+        return mattes
 
     def _persist_masks(
         self,
@@ -466,10 +570,21 @@ class AIEngine:
         overlay_b64: str | None,
         combined: np.ndarray | None,
         per_object: dict[int, np.ndarray],
-    ) -> None:
-        """Write the overlay and mattes for one frame to the session cache."""
+    ) -> str | None:
+        """Write the overlay and mattes for one frame to the session cache.
+
+        Objects saved earlier but absent from ``per_object`` stay in the frame;
+        SAM 2 forgets them after a restart or once their prompts are cleared.
+
+        Returns:
+            The overlay of everything now saved for the frame.
+        """
         if not self.video_id or overlay_b64 is None or combined is None:
-            return
+            return overlay_b64
+
+        others = self._read_object_mattes(frame_idx, exclude=per_object)
+        if others:
+            overlay_b64, combined = self._compose(dict(sorted({**others, **per_object}.items())))
 
         mask_dir = CacheManager.get_mask_dir(self.video_id)
         alpha_dir = CacheManager.get_alpha_dir(self.video_id)
@@ -477,22 +592,49 @@ class AIEngine:
         with open(mask_dir / f"{frame_idx:05d}.png", "wb") as handle:
             handle.write(base64.b64decode(overlay_b64))
 
-        cv2.imwrite(str(alpha_dir / f"{frame_idx:05d}.png"), combined)
+        write_image(alpha_dir / f"{frame_idx:05d}.png", combined)
 
         for obj_id, alpha in per_object.items():
             obj_dir = alpha_dir / f"obj{obj_id}"
             obj_dir.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(obj_dir / f"{frame_idx:05d}.png"), alpha)
+            write_image(obj_dir / f"{frame_idx:05d}.png", alpha)
+
+        return overlay_b64
 
     def _delete_object_alpha(self, obj_id: int) -> None:
         """Delete the per-object matte directory for a removed layer."""
         if not self.video_id:
             return
-        import shutil
 
         obj_dir = CacheManager.get_alpha_dir(self.video_id) / f"obj{obj_id}"
         if obj_dir.exists():
             shutil.rmtree(obj_dir, ignore_errors=True)
+
+    def _rewrite_frame(self, frame_idx: int, exclude: Any = ()) -> None:
+        """Rebuild a frame's overlay and matte from the saved per-object mattes."""
+        name = f"{frame_idx:05d}.png"
+        mask_path = CacheManager.get_mask_dir(self.video_id) / name
+        alpha_path = CacheManager.get_alpha_dir(self.video_id) / name
+        saved = sorted(self._read_object_mattes(frame_idx, exclude).items())
+        layers = {obj_id: matte for obj_id, matte in saved if matte.any()}
+
+        if not layers:
+            mask_path.unlink(missing_ok=True)
+            alpha_path.unlink(missing_ok=True)
+            return
+
+        overlay_b64, combined = self._compose(layers)
+        mask_path.write_bytes(base64.b64decode(overlay_b64))
+        write_image(alpha_path, combined)
+
+    def _saved_overlay(self, frame_idx: int) -> str | None:
+        """Return the saved overlay of a frame as base64, if it has one."""
+        path = CacheManager.get_mask_dir(self.video_id) / f"{frame_idx:05d}.png"
+        return base64.b64encode(path.read_bytes()).decode("utf-8") if path.exists() else None
+
+    def _discard_refined(self) -> None:
+        """Drop MatAnyone output, which would put removed masks back into an export."""
+        shutil.rmtree(CacheManager.get_video_dir(self.video_id) / "refined", ignore_errors=True)
 
     def _clear_stale_non_cond_memory(self, start_frame: int, reverse: bool = False) -> None:
         """Drop cached non-conditioning outputs in the direction of propagation.
@@ -544,21 +686,14 @@ class AIEngine:
             start_frame: Frame to start from. Defaults to the earliest annotation.
             reverse: Track backwards through the timeline instead of forwards.
         """
-        if not self.state.is_tracking or not self.inference_state:
-            logger.warning("Propagation requested while not tracking or with no state")
+        if not self.state.is_tracking:
+            logger.warning("Propagation requested while not tracking")
             return
-
-        if start_frame is not None and (reverse or start_frame > 0):
-            self._clear_stale_non_cond_memory(start_frame, reverse=reverse)
-
-        logger.info(
-            "Starting propagation from frame %s (%s)",
-            start_frame, "backward" if reverse else "forward",
-        )
 
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=32)
         SENTINEL = object()
+        abandoned = threading.Event()
 
         def publish(item) -> None:
             """Hand an item to the event loop, blocking when the queue is full."""
@@ -573,11 +708,13 @@ class AIEngine:
                         reverse=reverse,
                     )
                     for frame_idx, obj_ids, mask_logits in generator:
+                        if abandoned.is_set():
+                            return
                         if self.state.cancel_requested:
                             publish(("cancelled", frame_idx))
                             return
                         overlay, combined, per_object = self._render_masks(obj_ids, mask_logits)
-                        self._persist_masks(frame_idx, overlay, combined, per_object)
+                        overlay = self._persist_masks(frame_idx, overlay, combined, per_object)
                         publish(("frame", frame_idx, [int(o) for o in obj_ids], overlay))
                 publish(("completed", None))
             except BaseException as exc:  # noqa: BLE001 - forwarded to the client
@@ -586,21 +723,31 @@ class AIEngine:
             finally:
                 asyncio.run_coroutine_threadsafe(queue.put(SENTINEL), loop)
 
-        task = loop.run_in_executor(None, worker)
-
-        total_timeline = max(self.state.total_frames or self.frame_count, 1)
-        if start_frame is not None:
-            expected_span = (start_frame + 1) if reverse else max(1, total_timeline - start_frame)
-        else:
-            expected_span = total_timeline
-        processed_count = 0
+        task = None
+        item = None
+        outcome: dict[str, Any] | None = None
 
         try:
-            while True:
-                item = await queue.get()
-                if item is SENTINEL:
-                    break
+            if not self.inference_state:
+                raise RuntimeError("No video is loaded into the AI engine.")
 
+            if start_frame is not None and (reverse or start_frame > 0):
+                self._clear_stale_non_cond_memory(start_frame, reverse=reverse)
+
+            logger.info(
+                "Starting propagation from frame %s (%s)",
+                start_frame, "backward" if reverse else "forward",
+            )
+            task = loop.run_in_executor(None, worker)
+
+            total_timeline = max(self.state.total_frames or self.frame_count, 1)
+            if start_frame is not None:
+                expected_span = (start_frame + 1) if reverse else max(1, total_timeline - start_frame)
+            else:
+                expected_span = total_timeline
+            processed_count = 0
+
+            while (item := await queue.get()) is not SENTINEL:
                 kind = item[0]
                 if kind == "frame":
                     _, frame_idx, obj_ids, overlay = item
@@ -614,15 +761,31 @@ class AIEngine:
                         "mask_base64": overlay,
                     })
                 elif kind == "cancelled":
-                    await send_json({"status": "cancelled", "frame": item[1]})
+                    outcome = {"status": "cancelled", "frame": item[1]}
                 elif kind == "completed":
-                    await send_json({"status": "completed"})
+                    outcome = {"status": "completed"}
                 elif kind == "error":
-                    await send_json({"status": "error", "message": str(item[1])})
+                    outcome = {"status": "tracking_error", "message": str(item[1])}
+        except Exception as exc:  # noqa: BLE001 - reported below
+            logger.exception("Propagation aborted: %s", exc)
+            outcome = {"status": "tracking_error", "message": str(exc)}
         finally:
-            await task
-            self.state.finish_tracking()
-            MemoryManager.cleanup()
+            # However the loop above ended, stop the worker and keep draining:
+            # it blocks in publish() for as long as the queue is full.
+            abandoned.set()
+            try:
+                if task is not None:
+                    while item is not SENTINEL:
+                        item = await queue.get()
+                    await task
+            finally:
+                self.state.finish_tracking()
+                MemoryManager.cleanup()
+
+        # Sent last, so the client can start new work as soon as it hears this.
+        if outcome is not None:
+            with contextlib.suppress(Exception):
+                await send_json(outcome)
 
     # ── Export ────────────────────────────────────────────────────────────
 
@@ -645,10 +808,7 @@ class AIEngine:
         Returns:
             An 8-bit single-channel matte, or None when the file is missing.
         """
-        if not path.exists():
-            return None
-
-        raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        raw = read_image(path, cv2.IMREAD_UNCHANGED)
         if raw is None:
             return None
 
@@ -766,6 +926,9 @@ class AIEngine:
             return None
 
         refined_root = video_dir / "refined"
+        # Mattes left by an earlier export must not be mixed into this one.
+        if refined_root.exists():
+            shutil.rmtree(refined_root)
         merged_dir = refined_root / "merged"
         merged_dir.mkdir(parents=True, exist_ok=True)
 
@@ -796,13 +959,14 @@ class AIEngine:
             per_object_dirs: list[Path] = []
 
             for position, obj_dir in enumerate(object_dirs, start=1):
-                mattes = sorted(obj_dir.glob("*.png"))
-                if not mattes:
-                    continue
-
-                seed_index = int(mattes[0].stem)
-                seed = cv2.imread(str(mattes[0]), cv2.IMREAD_GRAYSCALE)
-                if seed is None:
+                # Seed from the first frame that shows the object. Tracking also
+                # writes empty mattes for frames where it is not there yet.
+                for path in sorted(obj_dir.glob("*.png")):
+                    seed = read_image(path, cv2.IMREAD_GRAYSCALE)
+                    if seed is not None and seed.any():
+                        seed_index = int(path.stem)
+                        break
+                else:
                     continue
 
                 # Refine from the first annotated frame onwards. Seeding frame 0
@@ -844,20 +1008,25 @@ class AIEngine:
             # Merge layers by taking the strongest alpha at each pixel.
             def merge() -> None:
                 frame_names = sorted(
-                    {p.name for d in per_object_dirs for p in d.glob("*.png")}
+                    {p.name for d in (*object_dirs, *per_object_dirs) for p in d.glob("*.png")}
                 )
                 for name in frame_names:
                     accumulator: np.ndarray | None = None
-                    for directory in per_object_dirs:
-                        candidate = directory / name
-                        if not candidate.exists():
+                    for obj_dir in object_dirs:
+                        # MatAnyone refines every frame from its seed. Where the saved
+                        # matte was undone, the editor shows nothing, so neither may we.
+                        if not (obj_dir / name).exists():
                             continue
-                        matte = cv2.imread(str(candidate), cv2.IMREAD_GRAYSCALE)
+                        # An object without a refined matte here keeps its SAM 2 one.
+                        candidate = refined_root / obj_dir.name / name
+                        if not candidate.exists():
+                            candidate = obj_dir / name
+                        matte = read_image(candidate, cv2.IMREAD_GRAYSCALE)
                         if matte is None:
                             continue
                         accumulator = matte if accumulator is None else np.maximum(accumulator, matte)
                     if accumulator is not None:
-                        cv2.imwrite(str(merged_dir / name), accumulator)
+                        write_image(merged_dir / name, accumulator)
 
             await asyncio.to_thread(merge)
             logger.info("MatAnyone refinement complete: %s", merged_dir)
@@ -867,15 +1036,39 @@ class AIEngine:
             MemoryManager.cleanup()
 
     async def run_export(self, send_json, settings: dict[str, Any]) -> None:
-        """Composite frames and mattes into the requested output format.
+        """Run one export job and report how it ended.
 
         Args:
             send_json: Coroutine accepting one dict, used to reach the client.
             settings: Export options from the UI.
         """
+        try:
+            try:
+                result = await self._render_export(send_json, settings)
+            except ExportWriterError as exc:
+                logger.error("Export failed: %s", exc)
+                result = {"status": "export_error", "message": str(exc)}
+            except Exception as exc:  # noqa: BLE001 - surfaced to the user
+                logger.exception("Export failed: %s", exc)
+                result = {"status": "export_error", "message": str(exc)}
+            # Bring the tracking model back while the job still counts as busy,
+            # so no click or new export can race the reload.
+            await asyncio.to_thread(self.reload_after_export)
+        finally:
+            self.state.finish_export()
+        # Only now: the client may act on either message immediately.
+        await send_json(result)
+        await send_json({"status": "engine_ready"})
+
+    async def _render_export(self, send_json, settings: dict[str, Any]) -> dict[str, Any]:
+        """Composite frames and mattes into the requested output format.
+
+        Returns:
+            The terminal message. Unless it reports completion, nothing this
+            call created is left on disk.
+        """
         if not self.video_id:
-            await send_json({"status": "export_error", "message": "No video is loaded."})
-            return
+            return {"status": "export_error", "message": "No video is loaded."}
 
         export_format = str(settings.get("format", "mp4")).lower()
         export_type = str(settings.get("type", "alpha")).lower()
@@ -894,14 +1087,19 @@ class AIEngine:
         frame_paths = sorted(video_dir.glob("*.jpg"))
         total_frames = len(frame_paths)
         if total_frames == 0:
-            await send_json({"status": "export_error", "message": "No frames to export."})
-            return
+            return {"status": "export_error", "message": "No frames to export."}
+
+        # Resample by time: another frame rate must not change speed or length.
+        output_frames = max(1, round(total_frames * fps / self.video_fps))
 
         export_w, export_h = self.video_width, self.video_height
-        if resolution == "1080p":
-            export_w, export_h = 1920, 1080
-        elif resolution == "720p":
-            export_w, export_h = 1280, 720
+        box = {"1080p": (1920, 1080), "720p": (1280, 720)}.get(resolution)
+        if box:
+            # Fit inside the box (turned for portrait) without stretching.
+            if export_h > export_w:
+                box = box[::-1]
+            scale = min(box[0] / export_w, box[1] / export_h)
+            export_w, export_h = (max(2, 2 * round(side * scale / 2)) for side in (export_w, export_h))
 
         bg_colors = {
             "green": (0, 255, 0),
@@ -915,15 +1113,22 @@ class AIEngine:
         try:
             export_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            await send_json({
+            return {
                 "status": "export_error",
                 "message": f"Cannot write to the export folder {export_dir}: {exc}",
-            })
-            return
+            }
 
-        stem = f"rotofox_export_{int(time.time())}"
+        # Never reuse a name: whatever is at `target` is this export's to delete.
+        suffix = {"png": "", "mov": ".mov", "webm": ".webm"}.get(export_format, ".mp4")
+        base = stem = f"rotofox_export_{int(time.time())}"
+        number = 1
+        while (export_dir / f"{stem}{suffix}").exists():
+            number += 1
+            stem = f"{base}_{number}"
+        target = export_dir / f"{stem}{suffix}"
+
         writer = None
-
+        completed = False
         try:
             refined_dir = await self._refine_with_matanyone(send_json, video_dir)
             alpha_dir = CacheManager.get_alpha_dir(self.video_id)
@@ -932,16 +1137,12 @@ class AIEngine:
                 export_format, export_type, export_dir, stem, export_w, export_h, fps
             )
 
-            report_every = max(1, total_frames // 50)
-
-            for index, frame_path in enumerate(frame_paths):
-                if self.state.cancel_requested:
-                    await send_json({"status": "export_cancelled"})
-                    return
-
-                frame = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+            def render(frame_path: Path) -> None:
+                frame = read_image(frame_path, cv2.IMREAD_COLOR)
                 if frame is None:
-                    frame = np.zeros((self.video_height, self.video_width, 3), dtype=np.uint8)
+                    raise ExportWriterError(
+                        f"Could not read source frame {frame_path.name}. Import the video again."
+                    )
 
                 name = f"{int(frame_path.stem):05d}.png"
                 matte = None
@@ -957,42 +1158,49 @@ class AIEngine:
                     matte = cv2.resize(matte, (export_w, export_h), interpolation=cv2.INTER_LINEAR)
 
                 out_frame, out_alpha = self._composite(frame, matte, export_type, bgr_color)
-                writer.write(out_frame, out_alpha if needs_alpha or export_format == "png" else None)
+                # A solid or overlay export must stay opaque, also as PNG.
+                writer.write(out_frame, out_alpha if needs_alpha or export_type == "alpha" else None)
 
-                if index % report_every == 0 or index == total_frames - 1:
+            report_every = max(1, output_frames // 50)
+
+            for index in range(output_frames):
+                if self.state.cancel_requested:
+                    break
+                source = min(total_frames - 1, int(index * self.video_fps / fps + 1e-6))
+                # Off the event loop, so Cancel is received while frames render.
+                await asyncio.to_thread(render, frame_paths[source])
+
+                if index % report_every == 0 or index == output_frames - 1:
                     await send_json({
                         "status": "export_progress",
                         # Refinement occupies the first 40% of the bar.
-                        "progress": 40 + int((index + 1) / total_frames * 60)
-                        if refined_dir else int((index + 1) / total_frames * 100),
-                        "message": f"Rendering frame {index + 1}/{total_frames}...",
+                        "progress": 40 + int((index + 1) / output_frames * 60)
+                        if refined_dir else int((index + 1) / output_frames * 100),
+                        "message": f"Rendering frame {index + 1}/{output_frames}...",
                     })
-                    await asyncio.sleep(0)
+
+            if self.state.cancel_requested:
+                return {"status": "export_cancelled"}
 
             final_output_path = str(Path(writer.output_path).resolve())
-            writer.close()
-            writer = None
-
-            await send_json({
-                "status": "export_completed",
-                "file_path": final_output_path,
-            })
+            await asyncio.to_thread(writer.close)
+            completed = True
             logger.info("Export complete: %s", final_output_path)
+            return {"status": "export_completed", "file_path": final_output_path}
 
-        except ExportWriterError as exc:
-            logger.error("Export failed: %s", exc)
-            await send_json({"status": "export_error", "message": str(exc)})
-        except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            logger.exception("Export failed: %s", exc)
-            await send_json({"status": "export_error", "message": str(exc)})
         finally:
-            if writer is not None:
-                with contextlib.suppress(Exception):
-                    writer.close()
-            self.state.finish_export()
-            # Bring the tracking model back so the user can keep editing.
-            await asyncio.to_thread(self.reload_after_export)
-            await send_json({"status": "engine_ready"})
+            if not completed:
+                # Stop the encoder first: Windows cannot delete an open file.
+                if writer is not None:
+                    with contextlib.suppress(Exception):
+                        writer.abort()
+                try:
+                    if target.is_dir():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Could not remove the partial export %s: %s", target, exc)
 
     @staticmethod
     def _composite(

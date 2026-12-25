@@ -124,6 +124,20 @@ def default_checkpoints_dir() -> Path:
     return fallback
 
 
+def bundled_checkpoints_dir() -> Path | None:
+    """Read-only folder of weights shipped with the application, if there is one.
+
+    Portable and offline-installer builds put ``checkpoints/`` next to the
+    desktop executable. The shell names that folder in ``ROTOFOX_APP_DIR``,
+    because the location of a venv backend says nothing about it.
+    """
+    app_dir = os.getenv("ROTOFOX_APP_DIR", "").strip()
+    if not app_dir and not is_frozen():
+        return None
+    candidate = (Path(app_dir) if app_dir else bundle_dir()) / "checkpoints"
+    return candidate if candidate.is_dir() else None
+
+
 def safe_id(value: str) -> str:
     """Validate an identifier that will be used as a directory name.
 

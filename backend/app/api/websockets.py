@@ -21,11 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import logging
 import os
 import platform
 import subprocess
+from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -43,9 +43,30 @@ router = APIRouter()
 
 ai_engine = AIEngine(auto_init=False)
 
+# The event loop only holds weak references to tasks, so running jobs are kept here.
+_background_tasks: set[asyncio.Task] = set()
+
 # Close codes
 CLOSE_POLICY_VIOLATION = 1008
 CLOSE_TRY_AGAIN_LATER = 1013
+
+# These change state that a running job reads from its worker thread.
+# set_video_id is checked separately, and tracking and export have their own replies.
+MUTATING_ACTIONS = frozenset(
+    {"load_model", "set_checkpoints_dir", "click", "clear_clicks", "remove_object"}
+)
+# These act on the engine's loaded video, which must be the one this session shows.
+VIDEO_ACTIONS = frozenset({"click", "clear_clicks", "remove_object", "track_forward", "export"})
+BUSY_REPLY = {"status": "error", "code": "busy", "message": "Please wait for the current job to finish."}
+# A failed action replies "error", except where the UI is waiting on a specific status.
+FAILURE_STATUS = {"track_forward": "tracking_error", "export": "export_error"}
+
+
+def _spawn(coro: Coroutine[Any, Any, None]) -> None:
+    """Run a job in the background, keeping it alive until it finishes."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 def _open_in_file_manager(path: Path) -> None:
@@ -94,6 +115,18 @@ def _resolve_openable_directory(raw: str) -> Path:
     raise ValueError(f"Refusing to open a folder outside your home directory: {candidate}")
 
 
+def _frame_index(value: Any) -> int:
+    """Parse a frame number sent by the client, rejecting ones outside the video.
+
+    Raises:
+        ValueError: If it is not a number or falls outside the loaded video.
+    """
+    frame_idx = int(value)
+    if ai_engine.frame_count and not 0 <= frame_idx < ai_engine.frame_count:
+        raise ValueError(f"Frame {frame_idx} is outside the video (0-{ai_engine.frame_count - 1}).")
+    return frame_idx
+
+
 @router.websocket("/ws/editor")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """Handle the editor's WebSocket session."""
@@ -123,31 +156,64 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     logger.info("Editor connected")
     session_video_id: str | None = None
+    # A finished download loads its model beside the message loop.
+    engine_lock = asyncio.Lock()
 
     async def send(payload: dict[str, Any]) -> None:
         await websocket.send_json(payload)
 
-    try:
+    async def load_session_video() -> None:
+        """Load the linked video if the current model has no state for it."""
+        async with engine_lock:
+            video_id = session_video_id or ai_engine.video_id
+            if not video_id or ai_engine.predictor is None or ai_engine.state.is_busy:
+                return
+            if ai_engine.inference_state is None or ai_engine.video_id != video_id:
+                await asyncio.to_thread(ai_engine.load_video, video_id)
+
+    action: str | None = None
+
+    async def serve() -> None:
+        """Dispatch messages until the socket closes."""
+        nonlocal action, session_video_id
         while True:
+            action = None
             data = await websocket.receive_json()
             action = data.get("action")
             logger.debug("Action received: %s", action)
+
+            if action in MUTATING_ACTIONS and ai_engine.state.is_busy:
+                await send(BUSY_REPLY)
+                continue
+
+            # With no active model an import cannot be loaded, and the engine
+            # still holds the previous video.
+            other_video = session_video_id is not None and session_video_id != ai_engine.video_id
+            if other_video and action in VIDEO_ACTIONS:
+                raise RuntimeError("This video is not loaded. Activate a SAM 2 model in the Model Hub.")
 
             # ── Session ───────────────────────────────────────────────────
             if action == "set_video_id":
                 video_id = data.get("video_id")
                 if not video_id:
                     continue
+                # A reconnect during a job may link the video that is already
+                # loaded; that changes nothing in the engine.
+                busy = ai_engine.state.is_busy
+                if busy and video_id != ai_engine.video_id:
+                    await send(BUSY_REPLY)
+                    continue
                 session_video_id = video_id
                 try:
-                    await asyncio.to_thread(ai_engine.ensure_initialized)
-                    if ai_engine.predictor is None:
-                        await send({
-                            "status": "error",
-                            "message": "No SAM 2 model is active. Activate one in the Model Hub.",
-                        })
-                    elif ai_engine.inference_state is None or ai_engine.video_id != video_id:
-                        await asyncio.to_thread(ai_engine.load_video, video_id)
+                    if not busy:
+                        await asyncio.to_thread(ai_engine.ensure_initialized)
+                        if ai_engine.predictor is None:
+                            await send({
+                                "status": "error",
+                                "message": "No SAM 2 model is active. Activate one in the Model Hub.",
+                            })
+                        else:
+                            await load_session_video()
                     await send({
                         "status": "video_loaded",
                         "video_id": video_id,
@@ -184,9 +250,19 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 async def do_download(_mid=model_id) -> None:
                     try:
                         await ModelManager.download_model_async(_mid, report)
-                        if ai_engine.predictor is None and _mid in TRACKING_MODEL_IDS:
-                            with contextlib.suppress(Exception):
-                                await asyncio.to_thread(ai_engine.load_model, _mid)
+                        if _mid in TRACKING_MODEL_IDS:
+                            try:
+                                activated = False
+                                async with engine_lock:
+                                    # A running export unloads the model and restores it itself.
+                                    if ai_engine.predictor is None and not ai_engine.state.is_busy:
+                                        await asyncio.to_thread(ai_engine.load_model, _mid)
+                                        activated = True
+                                if activated:
+                                    # A video imported before any model existed.
+                                    await load_session_video()
+                            except Exception:  # noqa: BLE001 - the download itself succeeded
+                                logger.exception("Could not activate %s after downloading it", _mid)
                         await send({"status": "download_completed", "model_id": _mid})
                     except DownloadCancelled:
                         await send({"status": "download_cancelled", "model_id": _mid})
@@ -198,7 +274,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             "message": str(exc),
                         })
 
-                asyncio.create_task(do_download())
+                _spawn(do_download())
 
             elif action == "cancel_download":
                 ModelManager.cancel_download()
@@ -206,12 +282,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             elif action == "load_model":
                 model_id = data.get("model_id")
                 try:
-                    await asyncio.to_thread(ai_engine.load_model, model_id)
-                    if ai_engine.video_id:
-                        try:
-                            await asyncio.to_thread(ai_engine.load_video, ai_engine.video_id)
-                        except RuntimeError as exc:
-                            logger.warning("Could not re-init video after model swap: %s", exc)
+                    async with engine_lock:
+                        await asyncio.to_thread(ai_engine.load_model, model_id)
+                    try:
+                        await load_session_video()
+                    except RuntimeError as exc:
+                        logger.warning("Could not re-init video after model swap: %s", exc)
                     await send({"status": "model_loaded", "model_id": model_id})
                 except (RuntimeError, ValueError, FileNotFoundError) as exc:
                     logger.error("load_model failed: %s", exc)
@@ -220,7 +296,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             elif action == "set_checkpoints_dir":
                 try:
                     ModelManager.save_config(data.get("checkpoints_dir", ""))
-                    ai_engine._init_model()  # noqa: SLF001 - deliberate re-scan
+                    async with engine_lock:
+                        await asyncio.to_thread(ai_engine.rescan_models)
+                    try:
+                        await load_session_video()
+                    except RuntimeError as exc:
+                        logger.warning("Could not re-init video after the folder change: %s", exc)
                     info = ModelManager.get_system_info()
                     info["active_model"] = ai_engine.active_model_id
                     await send({"status": "system_info", "system_info": info})
@@ -244,28 +325,28 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         "message": "No video is linked to this session. Import a video first.",
                     })
                     continue
-                if ai_engine.state.is_busy:
-                    await send({
-                        "status": "error",
-                        "message": "Please wait for the current job to finish.",
-                    })
-                    continue
-
                 try:
-                    mask_b64 = await asyncio.to_thread(
-                        ai_engine.add_point_or_box,
-                        frame_idx=int(data.get("frame_idx", 0)),
-                        obj_id=int(data.get("obj_id", 1)),
-                        points=data.get("points") or [],
-                        labels=data.get("labels") or [],
-                        box=data.get("box"),
-                    )
-                    await send({
-                        "status": "received",
-                        "frame": int(data.get("frame_idx", 0)),
-                        "obj_id": int(data.get("obj_id", 1)),
-                        "mask_base64": mask_b64,
-                    })
+                    frame_idx = _frame_index(data.get("frame_idx", 0))
+                    obj_id = int(data.get("obj_id", 1))
+                    points = data.get("points") or []
+                    box = data.get("box")
+                    reply = {"status": "received", "frame": frame_idx, "obj_id": obj_id}
+                    if not points and not box:
+                        # The user undid their last prompt for this object here.
+                        reply["mask_base64"] = await asyncio.to_thread(
+                            ai_engine.clear_frame_prompts, frame_idx, obj_id
+                        )
+                        reply["prompts_cleared"] = True
+                    else:
+                        reply["mask_base64"] = await asyncio.to_thread(
+                            ai_engine.add_point_or_box,
+                            frame_idx=frame_idx,
+                            obj_id=obj_id,
+                            points=points,
+                            labels=data.get("labels") or [],
+                            box=box,
+                        )
+                    await send(reply)
                 except (RuntimeError, ValueError) as exc:
                     logger.error("click failed: %s", exc)
                     await send({"status": "error", "message": str(exc)})
@@ -275,7 +356,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await asyncio.to_thread(ai_engine.clear_all_prompts)
                     await send({
                         "status": "mask_update",
-                        "frame": int(data.get("frame_idx", 0)),
+                        "frame": _frame_index(data.get("frame_idx", 0)),
                         "mask_base64": None,
                         "cleared": True,
                     })
@@ -284,10 +365,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await send({"status": "error", "message": str(exc)})
 
             elif action == "remove_object":
-                frame_idx = int(data.get("frame_idx", 0))
+                frame_idx = _frame_index(data.get("frame_idx", 0))
                 try:
+                    obj_id = int(data.get("obj_id", 1))
                     mask_b64, remaining = await asyncio.to_thread(
-                        ai_engine.remove_object, int(data.get("obj_id", 1)), frame_idx
+                        ai_engine.remove_object, obj_id, frame_idx
                     )
                     # Always sent, including when the mask is None, so the canvas
                     # clears the removed layer instead of leaving it on screen.
@@ -296,6 +378,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         "frame": frame_idx,
                         "mask_base64": mask_b64,
                         "remaining_objects": remaining,
+                        "removed_object": obj_id,
                     })
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("remove_object failed")
@@ -305,13 +388,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             elif action == "track_forward":
                 if ai_engine.state.is_busy:
                     await send({
-                        "status": "error",
+                        "status": "tracking_error",
                         "message": "A job is already running. Stop it before starting another.",
                     })
                     continue
-                if ai_engine.inference_state is None:
+                if ai_engine.inference_state is None or ai_engine.predictor is None:
                     await send({
-                        "status": "error",
+                        "status": "tracking_error",
                         "message": "No video is loaded. Import a video and click your subject first.",
                     })
                     continue
@@ -319,10 +402,18 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 reverse = bool(data.get("reverse", False))
                 total_frames = int(data.get("total_frames") or ai_engine.frame_count or 0)
                 start_frame = data.get("start_frame")
-                start_frame = int(start_frame) if start_frame is not None else None
+                start_frame = _frame_index(start_frame) if start_frame is not None else None
+
+                # SAM 2 has nothing to propagate, and says so in its own terms.
+                if not ai_engine.prompts:
+                    await send({
+                        "status": "tracking_error",
+                        "message": "Click your subject first, then start tracking.",
+                    })
+                    continue
 
                 ai_engine.state.start_tracking(data.get("video_id"), total_frames)
-                asyncio.create_task(ai_engine.run_propagation(send, start_frame, reverse))
+                _spawn(ai_engine.run_propagation(send, start_frame, reverse))
 
             elif action == "cancel_tracking":
                 ai_engine.state.request_cancel()
@@ -336,7 +427,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     })
                     continue
                 ai_engine.state.start_export()
-                asyncio.create_task(ai_engine.run_export(send, data))
+                _spawn(ai_engine.run_export(send, data))
 
             elif action == "cancel_export":
                 ai_engine.state.request_cancel()
@@ -344,7 +435,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             # ── Masks ─────────────────────────────────────────────────────
             elif action == "get_mask":
                 frame_idx = int(data.get("frame_idx", 0))
-                if not ai_engine.video_id:
+                if not ai_engine.video_id or other_video:
                     await send({"status": "mask_update", "frame": frame_idx, "mask_base64": None})
                     continue
 
@@ -370,6 +461,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             else:
                 logger.warning("Unknown action: %s", action)
 
+    try:
+        while True:
+            try:
+                await serve()
+            except WebSocketDisconnect:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one bad action must not end the session
+                logger.exception("Action %s failed", action)
+                await send({"status": FAILURE_STATUS.get(action, "error"), "message": str(exc)})
     except WebSocketDisconnect:
         logger.info("Editor disconnected")
     except Exception as exc:  # noqa: BLE001

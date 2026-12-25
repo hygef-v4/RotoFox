@@ -26,7 +26,7 @@ from typing import Any
 import torch
 from fastapi.concurrency import run_in_threadpool
 
-from app.core.paths import config_file, default_checkpoints_dir
+from app.core.paths import bundled_checkpoints_dir, config_file, default_checkpoints_dir
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +108,7 @@ class ModelManager:
     _custom_checkpoints_dir: str | None = None
     _config_loaded: bool = False
     _cancel_requested: bool = False
+    _active_download: str | None = None
 
     # ── Configuration ─────────────────────────────────────────────────────
 
@@ -180,8 +181,26 @@ class ModelManager:
 
     @classmethod
     def checkpoint_path(cls, model_id: str) -> Path:
-        """Return the on-disk path where a model's weights live."""
-        return cls.get_checkpoints_dir() / MODELS[model_id]["checkpoint"]
+        """Return the on-disk path where a model's weights live.
+
+        A complete copy shipped with the application is used when the
+        checkpoints folder has none. Downloads always go to that folder.
+        """
+        info = MODELS[model_id]
+        path = cls.get_checkpoints_dir() / info["checkpoint"]
+        bundled = bundled_checkpoints_dir()
+        if bundled and not cls._is_complete(path, info):
+            shipped = bundled / info["checkpoint"]
+            if cls._is_complete(shipped, info):
+                return shipped
+        return path
+
+    @staticmethod
+    def _is_complete(path: Path, info: dict[str, Any]) -> bool:
+        try:
+            return path.is_file() and path.stat().st_size >= info["min_bytes"]
+        except OSError:
+            return False
 
     @classmethod
     def is_downloaded(cls, model_id: str) -> bool:
@@ -193,11 +212,7 @@ class ModelManager:
         info = MODELS.get(model_id)
         if info is None:
             return False
-        path = cls.get_checkpoints_dir() / info["checkpoint"]
-        try:
-            return path.is_file() and path.stat().st_size >= info["min_bytes"]
-        except OSError:
-            return False
+        return cls._is_complete(cls.checkpoint_path(model_id), info)
 
     @classmethod
     def get_system_info(cls) -> dict[str, Any]:
@@ -239,7 +254,7 @@ class ModelManager:
 
         model_list: list[dict[str, Any]] = []
         for model_id, info in MODELS.items():
-            path = checkpoints_dir / info["checkpoint"]
+            path = cls.checkpoint_path(model_id)
             downloaded = cls.is_downloaded(model_id)
             size_mb = 0.0
             partial = False
@@ -305,11 +320,31 @@ class ModelManager:
         Raises:
             ValueError: If the model is unknown.
             DownloadCancelled: If the user aborted the download.
-            RuntimeError: If the transfer completes but the file is too small.
+            RuntimeError: If another download is running, or the transfer is
+                incomplete or too small.
         """
         if model_id not in MODELS:
             raise ValueError(f"Unknown model: {model_id}")
 
+        # One at a time: downloads share the cancel flag, and two of the same
+        # model would write the same .part file.
+        if cls._active_download is not None:
+            raise RuntimeError(
+                f"{MODELS[cls._active_download]['name']} is already downloading. "
+                "Wait for it to finish or cancel it first."
+            )
+        cls._active_download = model_id
+        try:
+            await cls._download(model_id, on_progress_callback)
+        finally:
+            cls._active_download = None
+
+    @classmethod
+    async def _download(
+        cls,
+        model_id: str,
+        on_progress_callback: Callable[[int, int, int], Any],
+    ) -> None:
         info = MODELS[model_id]
         dest_path = cls.get_checkpoints_dir() / info["checkpoint"]
         part_path = dest_path.with_suffix(dest_path.suffix + ".part")
@@ -354,6 +389,13 @@ class ModelManager:
                         if percent != last_percent:
                             last_percent = percent
                             await on_progress_callback(percent, downloaded, total_size)
+
+            # read() returns b"" on a dropped connection, exactly as at the end.
+            if total_size > 0 and downloaded != total_size:
+                raise RuntimeError(
+                    f"Download of {info['name']} was interrupted: received {downloaded} "
+                    f"of {total_size} bytes. Please try again."
+                )
 
             if downloaded < info["min_bytes"]:
                 raise RuntimeError(

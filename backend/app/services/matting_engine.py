@@ -41,6 +41,8 @@ import cv2
 import numpy as np
 import torch
 
+from app.services.exporters import read_image, write_image
+
 logger = logging.getLogger(__name__)
 
 # Frames of "warm-up" fed to the network before the first real frame, so its
@@ -238,7 +240,7 @@ class MattingEngine:
 
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        first = cv2.imread(str(frame_paths[0]), cv2.IMREAD_COLOR)
+        first = read_image(frame_paths[0], cv2.IMREAD_COLOR)
         if first is None:
             raise ValueError(f"Could not read frame {frame_paths[0]}")
         src_h, src_w = first.shape[:2]
@@ -276,7 +278,7 @@ class MattingEngine:
 
         def load_frame(index: int) -> torch.Tensor:
             """Read one BGR frame and return it as a normalised RGB CHW tensor."""
-            bgr = cv2.imread(str(frame_paths[index]), cv2.IMREAD_COLOR)
+            bgr = read_image(frame_paths[index], cv2.IMREAD_COLOR)
             if bgr is None:
                 raise ValueError(f"Could not read frame {frame_paths[index]}")
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -318,7 +320,7 @@ class MattingEngine:
                 pha_u8 = cv2.resize(pha_u8, (src_w, src_h), interpolation=cv2.INTER_LINEAR)
 
             frame_index = start_index + (step - n_warmup)
-            cv2.imwrite(str(output_dir / f"{frame_index:05d}.png"), pha_u8)
+            write_image(output_dir / f"{frame_index:05d}.png", pha_u8)
             written += 1
 
             if on_progress is not None and (written % 10 == 0 or written == total):

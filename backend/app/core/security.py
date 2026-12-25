@@ -91,7 +91,8 @@ def verify_token(candidate: str | None) -> bool:
         return True
     if not candidate:
         return False
-    return secrets.compare_digest(candidate, _session_token)
+    # Bytes, because compare_digest raises TypeError on a non-ASCII str.
+    return secrets.compare_digest(candidate.encode(), _session_token.encode())
 
 
 def is_origin_allowed(origin: str | None) -> bool:

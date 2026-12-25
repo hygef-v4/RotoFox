@@ -34,9 +34,33 @@ from app.core.paths import bundle_dir
 
 logger = logging.getLogger(__name__)
 
+# How long FFmpeg's final flush may go without growing the output before it is
+# considered hung. A slow encode keeps writing and is waited for indefinitely.
+FFMPEG_STALL_SECONDS = 120
+
 
 class ExportWriterError(RuntimeError):
     """Raised when an output file cannot be created or written."""
+
+
+def read_image(path: Path, flags: int) -> np.ndarray | None:
+    """``cv2.imread`` that also opens non-ASCII paths, which it cannot on Windows."""
+    try:
+        data = np.frombuffer(Path(path).read_bytes(), np.uint8)
+    except OSError:
+        return None
+    return cv2.imdecode(data, flags) if data.size else None
+
+
+def write_image(path: Path, image: np.ndarray) -> None:
+    """``cv2.imwrite`` for non-ASCII paths that raises instead of returning False."""
+    ok, encoded = cv2.imencode(Path(path).suffix, image)
+    if not ok:
+        raise ExportWriterError(f"Could not encode {path}")
+    try:
+        Path(path).write_bytes(encoded)
+    except OSError as exc:
+        raise ExportWriterError(f"Could not write {path}: {exc}") from exc
 
 
 def find_ffmpeg() -> str | None:
@@ -76,6 +100,9 @@ class FrameWriter(Protocol):
     def close(self) -> None:
         """Finish writing and release resources."""
 
+    def abort(self) -> None:
+        """Release resources without finishing. The output is to be discarded."""
+
     @property
     def output_path(self) -> str:
         """Path of the produced file or directory."""
@@ -85,7 +112,8 @@ class PngSequenceWriter:
     """Writes a numbered PNG sequence into a directory.
 
     With ``matte_only`` the alpha channel is written as a grayscale luma matte;
-    otherwise frames are written as RGBA with straight (unpremultiplied) alpha.
+    otherwise frames are written as RGB, or as RGBA with straight
+    (unpremultiplied) alpha when a matte is passed.
     """
 
     def __init__(self, output_dir: Path, matte_only: bool) -> None:
@@ -98,16 +126,16 @@ class PngSequenceWriter:
         path = self._dir / f"{self._index:05d}.png"
         if self._matte_only:
             matte = alpha if alpha is not None else np.zeros(frame_bgr.shape[:2], np.uint8)
-            cv2.imwrite(str(path), matte)
+            write_image(path, matte)
         else:
-            if alpha is None:
-                alpha = np.full(frame_bgr.shape[:2], 255, np.uint8)
-            bgra = np.dstack([frame_bgr, alpha])
-            cv2.imwrite(str(path), bgra)
+            write_image(path, frame_bgr if alpha is None else np.dstack([frame_bgr, alpha]))
         self._index += 1
 
     def close(self) -> None:
         logger.info("Wrote %d PNG frames to %s", self._index, self._dir)
+
+    def abort(self) -> None:
+        pass
 
     @property
     def output_path(self) -> str:
@@ -143,29 +171,34 @@ class FFmpegWriter:
             "-i", "pipe:0",
         ]
 
+        crop = ""
         if codec == "prores":
             # profile 4444 is the only ProRes profile carrying an alpha plane.
-            command += [
+            pix_fmt_out = "yuva444p10le" if with_alpha else "yuv444p10le"
+            encoder = [
                 "-c:v", "prores_ks",
                 "-profile:v", "4444",
-                "-pix_fmt", "yuva444p10le" if with_alpha else "yuv444p10le",
                 "-alpha_bits", "16",
                 "-vendor", "apl0",
             ]
         elif codec == "vp9":
-            command += [
-                "-c:v", "libvpx-vp9",
-                "-pix_fmt", "yuva420p" if with_alpha else "yuv420p",
-                "-b:v", "0",
-                "-crf", "24",
-            ]
+            pix_fmt_out = "yuva420p" if with_alpha else "yuv420p"
+            encoder = ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "24"]
         else:  # h264, no alpha
-            command += [
-                "-c:v", "libx264",
-                "-pix_fmt", "yuv420p",
-                "-crf", "18",
-                "-preset", "medium",
-            ]
+            pix_fmt_out = "yuv420p"
+            encoder = ["-c:v", "libx264", "-crf", "18", "-preset", "medium"]
+            # libx264 rejects odd sizes in 4:2:0; drop the last row or column.
+            crop = "crop=trunc(iw/2)*2:trunc(ih/2)*2,"
+
+        # Left alone, FFmpeg converts RGB with the BT.601 matrix and writes no
+        # colour tags, so HD players (which assume BT.709) shift every colour.
+        command += [
+            "-vf",
+            f"{crop}scale=out_color_matrix=bt709:out_range=tv,format={pix_fmt_out},"
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            *encoder,
+            "-pix_fmt", pix_fmt_out,
+        ]
 
         command.append(str(self._path))
 
@@ -216,7 +249,19 @@ class FFmpegWriter:
         if self._process.stdin:
             with contextlib.suppress(OSError):
                 self._process.stdin.close()
-        return_code = self._process.wait(timeout=120)
+        size = -1
+        while True:
+            try:
+                return_code = self._process.wait(timeout=FFMPEG_STALL_SECONDS)
+                break
+            except subprocess.TimeoutExpired as exc:
+                written = self._path.stat().st_size if self._path.exists() else 0
+                if written <= size:
+                    self.abort()
+                    raise ExportWriterError(
+                        f"FFmpeg stopped making progress while finishing {self._path.name}."
+                    ) from exc
+                size = written
         stderr = b""
         if self._process.stderr is not None:
             stderr = self._process.stderr.read() or b""
@@ -226,6 +271,14 @@ class FFmpegWriter:
                 f"{stderr.decode('utf-8', 'replace')[:500]}"
             )
         logger.info("FFmpeg finished writing %s", self._path)
+
+    def abort(self) -> None:
+        self._process.kill()
+        self._process.wait()
+        for pipe in (self._process.stdin, self._process.stderr):
+            if pipe:
+                with contextlib.suppress(OSError):
+                    pipe.close()
 
     @property
     def output_path(self) -> str:
@@ -253,6 +306,9 @@ class OpenCvWriter:
         self._writer.write(frame_bgr)
 
     def close(self) -> None:
+        self._writer.release()
+
+    def abort(self) -> None:
         self._writer.release()
 
     @property
